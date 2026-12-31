@@ -5,6 +5,8 @@ export type AnalysisReport = {
     metadata: ReportMetadata;
     rows: AnalysisRow[];
     statistics: ReportStatistics;
+    // the recording ended before anything was saved
+    is_empty: boolean;
 };
 
 export type ReportStatistics = {
@@ -123,13 +125,15 @@ function get_report_stats(rows: AnalysisRow[]): ReportStatistics {
 }
 
 export function parse_finished_report(report_json: NewlineDeliminatedJson): AnalysisReport {
-    const metadata = new ReportMetadata(report_json[0]);
+    const is_empty = report_json.length === 0;
+    const metadata = new ReportMetadata(report_json[0] ?? { analyzers: [] });
     const rows = get_rows(report_json.slice(1));
     const statistics = get_report_stats(rows);
     return {
         statistics,
         metadata,
         rows,
+        is_empty,
     };
 }
 

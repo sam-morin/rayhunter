@@ -79,4 +79,12 @@ describe('analysis report parsing', () => {
         expect(report.statistics.num_warnings).toEqual(2);
         expect(report.statistics.num_skipped_packets).toEqual(1);
     });
+
+    it('accepts the report of an empty recording', () => {
+        const report = parse_finished_report([]);
+        expect(report.is_empty).toBe(true);
+        expect(report.rows).toHaveLength(0);
+        expect(report.statistics.num_warnings).toEqual(0);
+        expect(parse_finished_report(SAMPLE_V2_REPORT_NDJSON).is_empty).toBe(false);
+    });
 });

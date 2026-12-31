@@ -13,6 +13,7 @@ pub mod log_limit;
 pub mod measurements;
 pub mod notifications;
 pub mod pcap;
+pub mod place_scan;
 pub mod qmdl_store;
 pub mod server;
 pub mod stats;
@@ -62,6 +63,7 @@ use utoipa::OpenApi;
         server::set_time_offset,
         server::debug_set_display_state,
         gps::post_gps,
+        gps::post_owntracks,
         gps::get_gps
     ),
     servers(

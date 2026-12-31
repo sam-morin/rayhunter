@@ -13,6 +13,7 @@ mod log_limit;
 mod measurements;
 mod notifications;
 mod pcap;
+mod place_scan;
 mod qmdl_store;
 mod server;
 mod stats;
@@ -22,6 +23,7 @@ mod webdav;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::battery::run_battery_notification_worker;
 use crate::cleanup::StorageLimits;
@@ -34,11 +36,12 @@ use crate::display::places::Places;
 use crate::display::player::PageSources;
 use crate::display::settings::SettingsStore;
 use crate::error::RayhunterError;
-use crate::gps::{get_gps, post_gps};
+use crate::gps::{get_gps, post_gps, post_owntracks};
 use crate::log_limit::run_log_limit_worker;
 use crate::measurements::get_measurements;
 use crate::notifications::{NotificationService, run_notification_worker};
 use crate::pcap::get_pcap;
+use crate::place_scan::run_place_scan_worker;
 use crate::qmdl_store::RecordingStore;
 use crate::server::{
     ServerState, add_mark, debug_set_display_state, get_analyzers, get_config, get_marks, get_qmdl,
@@ -107,6 +110,7 @@ fn get_router() -> AppRouter {
         .route("/api/debug/display-state", post(debug_set_display_state))
         .route("/api/gps", get(get_gps))
         .route("/api/gps", post(post_gps))
+        .route("/api/gps/owntracks", post(post_owntracks))
         .route("/", get(|| async { Redirect::permanent("/index.html") }))
         .route("/{*path}", get(serve_static))
 }
@@ -114,6 +118,29 @@ fn get_router() -> AppRouter {
 // Runs the axum server, taking all the elements needed to build up our
 // ServerState and a oneshot Receiver that'll fire when it's time to shutdown
 // (i.e. user hit ctrl+c)
+/// How long downloads may go on once the daemon restarts. The Wi-Fi client stops
+/// at the same time, so without a limit, one over Wi-Fi could block the restart
+/// until its connection times out, which takes many minutes.
+const FINISH_REQUESTS_WITHIN: Duration = Duration::from_secs(5);
+
+async fn serve(
+    listener: TcpListener,
+    app: Router,
+    shutdown_token: CancellationToken,
+    patience: Duration,
+) {
+    let too_late = async {
+        shutdown_token.cancelled().await;
+        tokio::time::sleep(patience).await;
+    };
+    let server =
+        axum::serve(listener, app).with_graceful_shutdown(shutdown_token.clone().cancelled_owned());
+    select! {
+        result = async { server.await } => result.unwrap(),
+        _ = too_late => warn!("not waiting any longer for requests to finish"),
+    }
+}
+
 async fn run_server(
     task_tracker: &TaskTracker,
     state: Arc<ServerState>,
@@ -126,10 +153,7 @@ async fn run_server(
 
     task_tracker.spawn(async move {
         info!("The orca is hunting for stingrays...");
-        axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_token.cancelled_owned())
-            .await
-            .unwrap();
+        serve(listener, app, shutdown_token, FINISH_REQUESTS_WITHIN).await;
     })
 }
 
@@ -417,8 +441,10 @@ async fn run_with_config(
         live_data,
         wifi_scan_lock: tokio::sync::Mutex::new(()),
         gps_state: Arc::new(tokio::sync::RwLock::new(initial_gps)),
+        owntracks_failed: Default::default(),
         update_status_lock: update_status_lock.clone(),
     });
+    run_place_scan_worker(&task_tracker, state.clone(), shutdown_token.clone());
     run_server(&task_tracker, state, shutdown_token.clone()).await;
 
     task_tracker.close();
@@ -431,6 +457,33 @@ async fn run_with_config(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// A download that nobody reads anymore must not block a restart.
+    #[tokio::test]
+    async fn test_stuck_download_does_not_block_shutdown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route("/", get(|| async { vec![0u8; 64 << 20] }));
+        let token = CancellationToken::new();
+        let patience = Duration::from_millis(300);
+        let server = tokio::spawn(serve(listener, app, token.clone(), patience));
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+        client.write_all(request).await.unwrap();
+        client.read_exact(&mut [0; 100]).await.unwrap();
+        token.cancel();
+        tokio::time::sleep(patience / 3).await;
+        assert!(!server.is_finished());
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the server should stop")
+            .unwrap();
+        // the port is free for the next run
+        TcpListener::bind(addr).await.unwrap();
+    }
 
     #[test]
     fn test_get_router() {

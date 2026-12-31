@@ -15,15 +15,15 @@ use tokio_util::task::TaskTracker;
 use wifi_station::{WifiState, WifiStatus};
 
 use crate::battery::get_battery_status;
-use crate::config::Config;
+use crate::config::{Config, GpsMode};
 use crate::display::DisplayState;
 use crate::display::buttons::{Key, KeyEvent, run_button_threads};
 use crate::display::collection;
 use crate::display::generic_framebuffer::GenericFramebuffer;
 use crate::display::live::{Disk, SharedLiveData, Surroundings};
 use crate::display::pages::{
-    Page, SETTINGS_ROWS, Warning, render, render_alert, render_marked, render_menu_hint,
-    render_new_tower, render_settings, render_unusual_tower,
+    Page, SETTINGS_ROWS, SIZE, Warning, render, render_alert, render_marked, render_menu_hint,
+    render_new_tower, render_settings, render_stealth_hint, render_unusual_tower,
 };
 use crate::display::settings::{ScreenSettings, SettingsStore, StayOn};
 use crate::stats::DiskStats;
@@ -48,6 +48,10 @@ const SETTINGS_FOR: Duration = Duration::from_secs(20);
 const MARKED_FOR: Duration = Duration::from_secs(3);
 const POWER_HELD: Duration = Duration::from_secs(1);
 const SAME_POWER_PRESS: Duration = Duration::from_millis(200);
+/// This many quick taps of Menu end the stealth mode
+const SECRET_TAPS: usize = 5;
+const SECRET_TAPS_WITHIN: Duration = Duration::from_secs(4);
+const STEALTH_HINT_FOR: Duration = Duration::from_secs(6);
 const SAVE_EVERY: Duration = Duration::from_secs(60);
 /// The Orbic's display. `sleep_mode` turns its chip on (1) and off (0), and
 /// `bl_gpio` the backlight. Nothing is visible unless both are on.
@@ -63,6 +67,8 @@ enum View {
     /// A tower that isn't normal at this place, until it's dismissed
     UnusualTower,
     Marked,
+    /// Tells how to end the stealth mode
+    StealthHint,
     /// Tells how to use the device's own menu, which shows once it's used
     MenuHint,
     /// Leaves the screen to the device's own software
@@ -89,6 +95,10 @@ struct Player {
     /// Whether to bookmark this moment
     wants_mark: bool,
     marked_until: Option<Instant>,
+    stealth_hint_until: Option<Instant>,
+    /// Whether to leave an empty, dark screen to the device's own software
+    must_blank: bool,
+    secret_taps: Vec<Instant>,
     is_night: bool,
     is_plugged_in: bool,
     /// Whether we can turn the screen on and off
@@ -117,6 +127,9 @@ impl Player {
             unusual_tower: false,
             wants_mark: false,
             marked_until: None,
+            stealth_hint_until: None,
+            must_blank: false,
+            secret_taps: vec![],
             is_night: false,
             is_plugged_in: false,
             controls_screen: true,
@@ -158,6 +171,10 @@ impl Player {
     }
 
     fn pressed(&mut self, event: KeyEvent, now: Instant) {
+        if self.settings.stealth {
+            self.pressed_in_stealth(event, now);
+            return;
+        }
         let can_use_screen = self.is_on || !self.controls_screen;
         if self.alert.is_some() && can_use_screen {
             if event.down {
@@ -217,6 +234,50 @@ impl Player {
         }
     }
 
+    fn pressed_in_stealth(&mut self, event: KeyEvent, now: Instant) {
+        if !event.down || event.key == Key::Power {
+            return;
+        }
+        let is_bounce = self
+            .secret_taps
+            .last()
+            .is_some_and(|at| now.duration_since(*at) < Duration::from_millis(60));
+        if is_bounce {
+            return;
+        }
+        self.secret_taps
+            .retain(|at| now.duration_since(*at) <= SECRET_TAPS_WITHIN);
+        self.secret_taps.push(now);
+        if self.secret_taps.len() >= SECRET_TAPS {
+            self.settings.stealth = false;
+            self.settings_changed = true;
+            self.page = Page::Home;
+            self.next_page_at = now + CHOSEN_FOR;
+            self.stealth_changed(now);
+        }
+    }
+
+    /// Forgets everything that was going on, except for alerts
+    fn stealth_changed(&mut self, now: Instant) {
+        self.secret_taps.clear();
+        self.stealth_hint_until = None;
+        self.chosen_setting = None;
+        self.aside_until = None;
+        self.menu_down_at = None;
+        self.power_down_at = None;
+        self.must_blank = self.settings.stealth;
+        self.wake(now);
+    }
+
+    /// Applies settings that may have been changed on the web page.
+    fn set_settings(&mut self, settings: ScreenSettings, now: Instant) {
+        let changed = settings.stealth != self.settings.stealth;
+        self.settings = settings;
+        if changed {
+            self.stealth_changed(now);
+        }
+    }
+
     fn menu_tapped(&mut self, now: Instant) {
         self.last_used = now;
         if let Some(row) = &mut self.chosen_setting {
@@ -248,7 +309,12 @@ impl Player {
             3 => settings.new_tower_popup = !settings.new_tower_popup,
             4 => settings.unusual_tower_alert = !settings.unusual_tower_alert,
             5 => settings.night_mode = settings.night_mode.next(),
-            6 => return self.step_aside(now, true),
+            6 => {
+                self.chosen_setting = None;
+                self.stealth_hint_until = Some(now + STEALTH_HINT_FOR);
+                return;
+            }
+            7 => return self.step_aside(now, true),
             _ => {
                 self.chosen_setting = None;
                 self.next_page_at = now + ROTATE_EVERY;
@@ -259,7 +325,7 @@ impl Player {
     }
 
     fn update_power(&mut self, now: Instant) {
-        if !self.controls_screen || self.aside_until.is_some() {
+        if !self.controls_screen || self.aside_until.is_some() || self.settings.stealth {
             return;
         }
         let mut timeout = self.settings.stay_on.timeout(self.is_plugged_in);
@@ -278,6 +344,17 @@ impl Player {
     }
 
     fn view(&mut self, now: Instant) -> View {
+        if let Some(until) = self.stealth_hint_until {
+            if now < until {
+                return View::StealthHint;
+            }
+            self.settings.stealth = true;
+            self.settings_changed = true;
+            self.stealth_changed(now);
+        }
+        if self.settings.stealth {
+            return View::Aside;
+        }
         let is_held = |at: Option<Instant>, time| at.is_some_and(|at| now - at >= time);
         if is_held(self.menu_down_at, LONG_PRESS) {
             self.menu_down_at = None;
@@ -341,12 +418,15 @@ impl Player {
 
     /// Whether to keep Menu presses from the device's own software
     fn wants_grab(&self) -> bool {
-        self.aside_until.is_none()
+        self.aside_until.is_none() && !self.settings.stealth
     }
 
     /// Whether the screen should be on. None leaves that to the device's own
     /// software.
     fn wants_screen_on(&self) -> Option<bool> {
+        if self.settings.stealth {
+            return None;
+        }
         (self.controls_screen && (self.aside_until.is_none() || self.alert.is_some()))
             .then_some(self.is_on)
     }
@@ -469,6 +549,7 @@ pub fn run_pages(
     let mut around = Surroundings {
         port: config.port,
         colorblind_mode: config.colorblind_mode,
+        uses_location: config.gps_mode == GpsMode::Api,
         ..Default::default()
     };
     let PageSources {
@@ -482,6 +563,8 @@ pub fn run_pages(
         let mut power = ScreenPower::new(Path::new(DISPLAY_PATH));
         player.controls_screen = power.is_on().await.is_some();
         info!("can control the screen: {}", player.controls_screen);
+        // after a restart in stealth mode, nothing of ours is on the screen yet
+        player.settings = settings.get();
         let mut page_store = settings.page_store();
         if !settings.get().auto_flip
             && let Some(page) = page_store.get()
@@ -501,16 +584,19 @@ pub fn run_pages(
                 around.disk = read_disk(&config);
                 battery_read_at = Some(now);
             }
-            player.settings = settings.get();
+            // a press may just have changed them
+            if !player.settings_changed {
+                player.set_settings(settings.get(), now);
+            }
             around.wifi = wifi.read().await.clone();
             let hour = rayhunter::clock::get_adjusted_now().hour();
             player.is_night = player.settings.night_mode.is_night(hour);
             {
                 let mut live = live.lock();
-                live.ssid = match around.wifi.state {
+                live.places.connected(match around.wifi.state {
                     WifiState::Connected => around.wifi.ssid.clone(),
                     _ => None,
-                };
+                });
                 live.tick(now);
                 if std::mem::take(&mut live.found_new_tower) && player.settings.new_tower_popup {
                     player.new_tower = true;
@@ -538,6 +624,15 @@ pub fn run_pages(
                 *grab = player.wants_grab();
                 changed
             });
+            if std::mem::take(&mut player.must_blank) {
+                // the device draws its own screen once Power turns it on
+                info!("going into stealth mode");
+                fb.write_buffer(vec![(0, 0, 0); (SIZE * SIZE) as usize])
+                    .await;
+                if player.controls_screen {
+                    power.update(Some(false)).await;
+                }
+            }
             let is_on = power.update(player.wants_screen_on()).await;
             if player.controls_screen && !power.works() {
                 warn!("the screen doesn't obey, leaving it to the device's own software");
@@ -556,6 +651,7 @@ pub fn run_pages(
                     View::NewTower => render_new_tower(&data, frame),
                     View::UnusualTower => render_unusual_tower(&data, frame),
                     View::Marked => render_marked(&data),
+                    View::StealthHint => render_stealth_hint(),
                     View::MenuHint => render_menu_hint(),
                     View::Alert(event_type) => {
                         let warning = data
@@ -673,13 +769,14 @@ mod tests {
     fn test_rotates_and_flips() {
         let mut test = Test::new();
         assert_eq!(test.wait(9_000), View::Page(Page::Home));
-        assert_eq!(test.wait(1_000), View::Page(Page::Tower));
-        assert_eq!(test.press(MENU, 100), View::Page(Page::Signal));
-        assert_eq!(test.wait(50_000), View::Page(Page::Signal));
-        assert_eq!(test.wait(10_000), View::Page(Page::Radar));
+        assert_eq!(test.wait(1_000), View::Page(Page::Score));
+        assert_eq!(test.press(MENU, 100), View::Page(Page::Tower));
+        assert_eq!(test.wait(50_000), View::Page(Page::Tower));
+        assert_eq!(test.wait(10_000), View::Page(Page::Signal));
         // bouncing contacts and the power button don't count
-        assert_eq!(test.press(MENU, 3), View::Page(Page::Radar));
-        assert_eq!(test.press(Key::Power, 100), View::Page(Page::Radar));
+        assert_eq!(test.press(MENU, 3), View::Page(Page::Signal));
+        assert_eq!(test.press(Key::Power, 100), View::Page(Page::Signal));
+        assert_eq!(test.wait(10_000), View::Page(Page::Radar));
         // pages that aren't worth showing without being asked are skipped
         assert_eq!(test.wait(10_000), View::Page(Page::Collection));
         test.player.settings.auto_flip = false;
@@ -738,9 +835,9 @@ mod tests {
         test.wait(10_000);
         assert_eq!(test.player.wants_screen_on(), Some(false));
         // the press that wakes it does nothing else
-        assert_eq!(test.press(MENU, 100), View::Page(Page::Tower));
+        assert_eq!(test.press(MENU, 100), View::Page(Page::Score));
         assert_eq!(test.player.wants_screen_on(), Some(true));
-        assert_eq!(test.press(MENU, 100), View::Page(Page::Signal));
+        assert_eq!(test.press(MENU, 100), View::Page(Page::Tower));
     }
 
     #[test]
@@ -822,7 +919,7 @@ mod tests {
         }
         test.press(MENU, 800);
         assert_eq!(test.player.settings.night_mode, NightMode::From22);
-        for _ in 0..2 {
+        for _ in 0..3 {
             test.press(MENU, 100);
         }
         assert_eq!(test.press(MENU, 800), View::Page(Page::Settings));
@@ -831,10 +928,65 @@ mod tests {
         assert_eq!(test.wait(19_000), View::Settings(0));
         assert_eq!(test.wait(2_000), View::Page(Page::Settings));
         test.press(MENU, 800);
-        for _ in 0..6 {
+        for _ in 0..7 {
             test.press(MENU, 100);
         }
         assert_eq!(test.press(MENU, 800), View::MenuHint);
+    }
+
+    #[test]
+    fn test_stealth() {
+        let mut test = Test::new();
+        test.player.page = Page::Settings;
+        test.press(MENU, 800);
+        for _ in 0..6 {
+            test.press(MENU, 100);
+        }
+        assert_eq!(test.press(MENU, 800), View::StealthHint);
+        assert!(!test.player.settings.stealth);
+        assert_eq!(test.wait(6_000), View::Aside);
+        assert!(test.player.settings.stealth && test.player.settings_changed);
+        assert!(std::mem::take(&mut test.player.must_blank));
+
+        // nothing gives it away, not even a warning
+        assert_eq!(test.warn(EventType::High), View::Aside);
+        test.player.unusual_tower_found(test.now);
+        assert_eq!(test.press(Key::Power, 1_500), View::Aside);
+        assert_eq!(test.press(MENU, 800), View::Aside);
+        assert_eq!(test.wait(900_000), View::Aside);
+        assert_eq!(test.player.wants_screen_on(), None);
+        assert!(!test.player.wants_grab());
+
+        // slow taps don't end it
+        for _ in 0..8 {
+            test.press(MENU, 100);
+            assert_eq!(test.wait(1_500), View::Aside);
+        }
+        test.wait(10_000);
+        for _ in 0..4 {
+            assert_eq!(test.press(MENU, 100), View::Aside);
+            test.wait(200);
+        }
+        // and then it shows what was missed
+        assert_eq!(test.press(MENU, 100), View::Alert(EventType::High));
+        assert!(!test.player.settings.stealth);
+        assert_eq!(test.player.wants_screen_on(), Some(true));
+    }
+
+    #[test]
+    fn test_stealth_from_the_web_page() {
+        let mut test = Test::new();
+        let settings = ScreenSettings {
+            stealth: true,
+            ..Default::default()
+        };
+        test.player.set_settings(settings, test.now);
+        assert_eq!(test.wait(1), View::Aside);
+        assert!(test.player.must_blank);
+        test.player
+            .set_settings(ScreenSettings::default(), test.now);
+        assert_eq!(test.wait(1), View::Page(Page::Home));
+        assert_eq!(test.player.wants_screen_on(), Some(true));
     }
 
     #[test]

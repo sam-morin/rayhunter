@@ -26,6 +26,12 @@
         <p>Report unavailable, try refreshing.</p>
     {:else if typeof entry.analysis_report === 'string'}
         <p>Error getting analysis report: {entry.analysis_report}</p>
+    {:else if entry.analysis_report.is_empty}
+        <p>
+            {current
+                ? 'Nothing was recorded yet.'
+                : 'Empty recording: it ended before anything was saved. You can delete it.'}
+        </p>
     {:else}
         {@const metadata: ReportMetadata = entry.analysis_report.metadata}
         {@const numWarnings: number = entry.get_num_warnings() || 0}

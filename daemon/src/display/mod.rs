@@ -9,6 +9,7 @@ pub mod live;
 mod pages;
 pub mod places;
 pub mod player;
+pub mod score;
 pub mod settings;
 mod text;
 

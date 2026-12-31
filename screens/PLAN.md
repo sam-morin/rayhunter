@@ -62,11 +62,17 @@ connecting. The watchdog fixed it, but took about 2.5 minutes.
       (strength only, as the Orbic can't tell direction)
 - [x] Tower hunt: a large hot/cold signal meter
 
+- [x] Place memory: the phone's location or the Wi-Fi networks nearby tell the
+      place, not only the network it's connected to
+- [x] Score from 0 to 100 of how suspicious things look, with the reasons
+- [x] Location from a phone (OwnTracks app), for Towerwatch's map
+
 ## 4. Looks
 
 - [x] Themes: Game Boy green, Matrix, amber terminal
 - [ ] Your own GIF as the home page
-- [ ] Stealth mode: Orbic's normal screen, with one status pixel
+- [x] Stealth mode: only Orbic's own screen, no alerts. Tap Menu 5 times fast to
+      end it (built, not tried on the Orbic yet)
 
 ## 5. Towerwatch talks back
 

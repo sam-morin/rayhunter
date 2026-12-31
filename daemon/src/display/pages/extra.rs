@@ -6,7 +6,7 @@ use wifi_station::WifiState;
 use super::*;
 use crate::display::places::LEARN_FOR;
 
-pub const SETTINGS_ROWS: usize = 8;
+pub const SETTINGS_ROWS: usize = 9;
 
 pub(super) fn radar(canvas: &mut Canvas, data: &ScreenData, frame: u32) {
     const CENTER: (i32, i32) = (64, 69);
@@ -301,18 +301,110 @@ pub(super) fn network(canvas: &mut Canvas, data: &ScreenData) {
     if data.wifi.ip.is_none() {
         canvas.text("on the Orbic's hotspot", 5, 98, &FONT_5X8, DIM);
     }
-    if let Some(place) = &data.place {
-        let hour = 60 * 60 * 1000;
-        let text = if place.is_moving() {
-            "this network moves".to_string()
-        } else if place.is_learned() {
-            format!("{} normal towers here", place.towers.len())
-        } else {
-            let total = LEARN_FOR.as_millis() as u64 / hour;
-            format!("learning: {} of {total} h", place.watched_ms / hour)
-        };
-        canvas.text(&text, 5, 108, &FONT_5X8, YELLOW);
+}
+
+/// How suspicious things look, and why
+pub(super) fn score(canvas: &mut Canvas, data: &ScreenData) {
+    let color = data.score_color();
+    canvas.header("SCORE", color, data);
+    if data.recording_for.is_none() {
+        canvas.text_center("Not recording", 56, &FONT_6X10, DIM);
+        return;
     }
+    let total = data.score.total.to_string();
+    canvas.text(&total, 5, 18, &FONT_10X20, color);
+    canvas.text(
+        data.score.level(),
+        10 + total.len() as i32 * 10,
+        25,
+        &FONT_6X10,
+        TEXT,
+    );
+    for i in 0..20 {
+        let is_lit = data.score.total > i as u32 * 5;
+        let color = if is_lit { color } else { GRID };
+        canvas.rect(5 + i * 6, 41, 4, 8, color);
+    }
+    if data.score.reasons.is_empty() {
+        canvas.text_center("Nothing stands out", 66, &FONT_6X10, data.good());
+    }
+    for (i, reason) in data.score.reasons.iter().take(4).enumerate() {
+        let y = 54 + i as i32 * 12;
+        canvas.text(&format!("+{}", reason.points), 5, y, &FONT_6X10, YELLOW);
+        canvas.text(reason.sign.text(), 27, y, &FONT_6X10, TEXT);
+        let age = match reason.age.as_secs() / 60 {
+            0 => "now".to_string(),
+            minutes @ 1..60 => format!("{minutes}m"),
+            minutes => format!("{}h", minutes / 60),
+        };
+        canvas.text_right(&age, W - 4, y + 1, &FONT_5X8, DIM);
+    }
+    canvas.text_center("a hint, not proof", 108, &FONT_5X8, DIM);
+}
+
+/// Where the device is, and how well it knows that place
+pub(super) fn place(canvas: &mut Canvas, data: &ScreenData) {
+    canvas.header("PLACE", BLUE, data);
+    let phone = match data.location_age {
+        _ if !data.uses_location => "off".to_string(),
+        None => "waiting".to_string(),
+        Some(age) if age.as_secs() < 60 => "just now".to_string(),
+        Some(age) => format!("{} ago", duration_text(age)),
+    };
+    let Some(place) = &data.place else {
+        canvas.text_center("On the move", 34, &FONT_7X13_BOLD, TEXT);
+        canvas.text_center("or a new place.", 52, &FONT_6X10, DIM);
+        canvas.text_center("Give it 5 minutes.", 63, &FONT_6X10, DIM);
+        canvas.text("phone GPS", 5, 92, &FONT_6X10, DIM);
+        canvas.text_right(&phone, W - 5, 92, &FONT_6X10, TEXT);
+        return;
+    };
+    for line in wrap(&place.name, 17, 1) {
+        canvas.text(&line, 5, 20, &FONT_7X13_BOLD, TEXT);
+    }
+    let hour = 60 * 60 * 1000;
+    let hours = place.watched_ms / hour;
+    let total = LEARN_FOR.as_millis() as u64 / hour;
+    let (status, color) = if place.is_moving() {
+        ("this one moves".to_string(), DIM)
+    } else if place.is_learned() {
+        ("knows this place".to_string(), data.good())
+    } else {
+        (format!("learning, {hours} of {total}h"), YELLOW)
+    };
+    canvas.text(&status, 5, 35, &FONT_6X10, color);
+    let width = W - 10;
+    canvas.rect(5, 48, width, 6, GRID);
+    canvas.rect(
+        5,
+        48,
+        hours.min(total) as i32 * width / total as i32,
+        6,
+        color,
+    );
+    let rows = [
+        ("towers", place.towers.len().to_string()),
+        ("wi-fi names", place.networks.len().to_string()),
+        ("phone GPS", phone),
+    ];
+    for (i, (label, value)) in rows.iter().enumerate() {
+        let y = 62 + i as i32 * 14;
+        canvas.text(label, 5, y, &FONT_6X10, DIM);
+        canvas.text_right(value, W - 5, y, &FONT_6X10, TEXT);
+        canvas.rect(5, y + 11, width, 1, PANEL);
+    }
+}
+
+/// Shows before our pages disappear
+pub fn render_stealth_hint() -> Canvas {
+    let mut canvas = Canvas::new(BACKGROUND);
+    canvas.text_center("STEALTH ON", 10, &FONT_10X20, TEXT);
+    canvas.text_center("The screen turns off.", 40, &FONT_6X10, DIM);
+    canvas.text_center("Then it looks like", 51, &FONT_6X10, DIM);
+    canvas.text_center("a normal hotspot.", 62, &FONT_6X10, DIM);
+    canvas.text_center("To get this back:", 82, &FONT_6X10, YELLOW);
+    canvas.text_center("tap Menu 5x fast", 96, &FONT_7X13_BOLD, YELLOW);
+    canvas
 }
 
 pub fn web_address(data: &ScreenData) -> String {
@@ -356,14 +448,15 @@ pub fn render_settings(data: &ScreenData, chosen: Option<usize>) -> Canvas {
         ("new towers", on_off(settings.new_tower_popup)),
         ("odd towers", on_off(settings.unusual_tower_alert)),
         ("night mode", settings.night_mode.name()),
+        ("stealth", on_off(settings.stealth)),
         ("Orbic menu", ">"),
         ("done", ""),
     ];
     for (i, (label, value)) in rows.into_iter().enumerate() {
-        let y = 18 + i as i32 * 11;
+        let y = 17 + i as i32 * 10;
         let is_chosen = chosen == Some(i);
         if is_chosen {
-            canvas.rect(2, y, W - 4, 11, BLUE);
+            canvas.rect(2, y, W - 4, 10, BLUE);
         }
         // dark on bright, which is readable in each theme
         let (label_color, value_color) = if is_chosen {
@@ -378,7 +471,7 @@ pub fn render_settings(data: &ScreenData, chosen: Option<usize>) -> Canvas {
         None => "hold Menu to change",
         Some(_) => "tap: next  hold: change",
     };
-    canvas.text_center(hint, 108, &FONT_5X8, YELLOW);
+    canvas.text_center(hint, 110, &FONT_5X8, YELLOW);
     canvas.dots(Page::Settings);
     canvas.themed(settings.theme)
 }

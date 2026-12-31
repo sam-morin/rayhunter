@@ -24,11 +24,13 @@ use crate::display::collection::SeenTower;
 use crate::display::journal::{Dropout, Today};
 use crate::display::live::Disk;
 use crate::display::places::Place;
+use crate::display::score::Score;
 use crate::display::settings::{ScreenSettings, Theme};
 
 mod extra;
 pub use extra::{
-    SETTINGS_ROWS, render_marked, render_new_tower, render_settings, render_unusual_tower,
+    SETTINGS_ROWS, render_marked, render_new_tower, render_settings, render_stealth_hint,
+    render_unusual_tower,
 };
 
 pub const SIZE: u32 = 128;
@@ -56,11 +58,13 @@ const RED: Rgb888 = rgb(0xff3b3b);
 #[serde(rename_all = "snake_case")]
 pub enum Page {
     Home,
+    Score,
     Tower,
     Signal,
     Radar,
     Hunt,
     Collection,
+    Place,
     Today,
     Dropouts,
     Warnings,
@@ -71,13 +75,15 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 13] = [
+    pub const ALL: [Page; 15] = [
         Page::Home,
+        Page::Score,
         Page::Tower,
         Page::Signal,
         Page::Radar,
         Page::Hunt,
         Page::Collection,
+        Page::Place,
         Page::Today,
         Page::Dropouts,
         Page::Warnings,
@@ -177,8 +183,13 @@ pub struct ScreenData {
     pub dropouts: Vec<Dropout>,
     /// Whether the latest dropout is still going on
     pub is_dropped: bool,
-    /// Where the device is, if its Wi-Fi network tells
+    /// Where the device is, if that's known
     pub place: Option<Place>,
+    /// How long ago a phone sent its location
+    pub location_age: Option<Duration>,
+    /// Whether a phone may send its location
+    pub uses_location: bool,
+    pub score: Score,
     /// Newest first
     pub warnings: Vec<Warning>,
     /// How many there were, including those not listed above
@@ -189,6 +200,15 @@ pub struct ScreenData {
 impl ScreenData {
     fn good(&self) -> Rgb888 {
         if self.colorblind_mode { BLUE } else { GREEN }
+    }
+
+    fn score_color(&self) -> Rgb888 {
+        match self.score.total {
+            0..15 => self.good(),
+            15..40 => YELLOW,
+            40..70 => ORANGE,
+            _ => RED,
+        }
     }
 
     fn status(&self) -> (&'static str, Rgb888) {
@@ -552,11 +572,13 @@ pub fn render(page: Page, data: &ScreenData, frame: u32) -> Canvas {
     let mut canvas = Canvas::new(BACKGROUND);
     match page {
         Page::Home => home(&mut canvas, data, frame),
+        Page::Score => extra::score(&mut canvas, data),
         Page::Tower => tower(&mut canvas, data),
         Page::Signal => signal(&mut canvas, data),
         Page::Radar => extra::radar(&mut canvas, data, frame),
         Page::Hunt => extra::hunt(&mut canvas, data, frame),
         Page::Collection => extra::collection(&mut canvas, data),
+        Page::Place => extra::place(&mut canvas, data),
         Page::Today => extra::today(&mut canvas, data),
         Page::Dropouts => extra::dropouts(&mut canvas, data),
         Page::Warnings => warnings(&mut canvas, data),
@@ -607,6 +629,11 @@ fn home(canvas: &mut Canvas, data: &ScreenData, frame: u32) {
         }
     }
     canvas.header(status, color, data);
+    if data.recording_for.is_some() {
+        let total = data.score.total.to_string();
+        canvas.text_right(&total, W - 5, 18, &FONT_10X20, data.score_color());
+        canvas.text_right("score", W - 8 - total.len() as i32 * 10, 26, &FONT_5X8, DIM);
+    }
 
     canvas.rect(0, 94, W, W - 94, BACKGROUND);
     let recording = match data.recording_for {
@@ -802,6 +829,7 @@ pub fn save_preview(name: &str, canvas: &Canvas) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::display::score::{Reason, Sign};
 
     fn warning(event_type: EventType, time: &str, message: &str) -> Warning {
         Warning {
@@ -892,7 +920,16 @@ mod tests {
             })
             .to_vec(),
             is_dropped: false,
-            place: None,
+            place: Some(Place {
+                name: "My home Wi-Fi".to_string(),
+                watched_ms: 30 * 60 * 60 * 1000,
+                towers: vec![("311480".to_string(), 1); 6],
+                networks: vec![String::new(); 23],
+                spot: Some((0.0, 0.0)),
+            }),
+            location_age: Some(Duration::from_secs(130)),
+            uses_location: true,
+            score: Score::default(),
             warnings: vec![],
             warning_count: 0,
             colorblind_mode: false,
@@ -923,6 +960,29 @@ mod tests {
                 warning(EventType::Low, "19:02", "Incomplete tower information"),
             ],
             warning_count: 4,
+            score: Score {
+                total: 100,
+                reasons: [
+                    (Sign::Warning(EventType::High), 70, 60),
+                    (Sign::OddTower, 25, 300),
+                    (Sign::StrongTower, 12, 1900),
+                    (Sign::Dropout, 3, 3900),
+                ]
+                .map(|(sign, points, age)| Reason {
+                    sign,
+                    points,
+                    age: Duration::from_secs(age),
+                })
+                .to_vec(),
+            },
+            place: Some(Place {
+                name: "Cafe upstairs".to_string(),
+                watched_ms: 5 * 60 * 60 * 1000,
+                towers: vec![("311480".to_string(), 1); 3],
+                networks: vec![String::new(); 9],
+                spot: None,
+            }),
+            location_age: None,
             ..sample()
         }
     }
@@ -941,6 +1001,9 @@ mod tests {
             storage: None,
             today: Today::default(),
             dropouts: vec![],
+            place: None,
+            uses_location: false,
+            location_age: None,
             ..sample()
         }
     }
@@ -1024,6 +1087,12 @@ mod tests {
         save("signal", render(Page::Signal, &sample(), 0));
         save("warnings", render(Page::Warnings, &alarmed(), 0));
         save("hint", render_menu_hint());
+        save("score", render(Page::Score, &alarmed(), 0));
+        save("score-calm", render(Page::Score, &sample(), 0));
+        save("place", render(Page::Place, &sample(), 0));
+        save("place-learning", render(Page::Place, &alarmed(), 0));
+        save("place-none", render(Page::Place, &empty(), 0));
+        save("stealth", render_stealth_hint());
         save("collection", render(Page::Collection, &sample(), 0));
         save("today", render(Page::Today, &sample(), 0));
         save("dropouts", render(Page::Dropouts, &sample(), 0));

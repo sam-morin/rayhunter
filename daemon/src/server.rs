@@ -17,6 +17,7 @@ use rayhunter::qmdl::QmdlMessageReader;
 use serde::{Deserialize, Serialize};
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use tokio::fs::write;
 use tokio::io::copy;
 use tokio::io::duplex;
@@ -55,6 +56,8 @@ pub struct ServerState {
     pub live_data: Option<SharedLiveData>,
     pub wifi_scan_lock: tokio::sync::Mutex<()>,
     pub gps_state: Arc<RwLock<Option<GpsData>>>,
+    /// Whether the last message from OwnTracks was of no use
+    pub owntracks_failed: AtomicBool,
     pub update_status_lock: Arc<RwLock<UpdateStatus>>,
 }
 
@@ -717,6 +720,7 @@ mod tests {
             live_data: None,
             wifi_scan_lock: tokio::sync::Mutex::new(()),
             gps_state: Arc::new(RwLock::new(None)),
+            owntracks_failed: AtomicBool::new(false),
             update_status_lock: Arc::new(RwLock::new(UpdateStatus::default())),
         })
     }

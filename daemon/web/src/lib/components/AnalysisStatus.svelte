@@ -22,6 +22,8 @@
                 return 'Loading...';
             } else if (typeof entry.analysis_report === 'string') {
                 return entry.analysis_report;
+            } else if (entry.analysis_report.is_empty) {
+                return 'Empty';
             } else {
                 return `${entry.analysis_report.statistics.num_warnings} warnings`;
             }
@@ -37,7 +39,8 @@
     });
 
     let button_class = $derived.by(() => {
-        if (!ready) {
+        const report = entry.analysis_report;
+        if (!ready || (typeof report === 'object' && report.is_empty)) {
             return 'text-gray-700 dark:text-gray-300';
         } else if ((entry.get_num_warnings() || 0) < 1) {
             return 'text-green-700 dark:text-green-300 border-green-500 dark:border-green-700 bg-green-200 dark:bg-green-950 text-blue-600 border rounded-full px-2';

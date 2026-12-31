@@ -89,7 +89,14 @@
             label="Tell me about towers that are unusual at this place"
             bind:checked={settings.unusual_tower_alert}
             onchange={save}
-            help="The Wi-Fi network the device is connected to tells it where it is. It learns a place for 24 hours first."
+            help="Your phone's location or the Wi-Fi networks nearby tell it where it is. It learns a place for 24 hours first."
+        />
+        <CheckboxField
+            id="stealth"
+            label="Stealth mode"
+            bind:checked={settings.stealth}
+            onchange={save}
+            help="Shows only the device's own screen, without any alerts. Rayhunter keeps recording. Tap Menu 5 times quickly to end it."
         />
         <FormField
             id="night_mode"

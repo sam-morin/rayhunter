@@ -140,6 +140,8 @@ pub struct ScreenSettings {
     /// Tell when a tower shows up that was never seen at this place
     pub unusual_tower_alert: bool,
     pub night_mode: NightMode,
+    /// Show nothing of ours, only the device's own screen
+    pub stealth: bool,
 }
 
 impl Default for ScreenSettings {
@@ -151,6 +153,7 @@ impl Default for ScreenSettings {
             new_tower_popup: true,
             unusual_tower_alert: true,
             night_mode: NightMode::default(),
+            stealth: false,
         }
     }
 }

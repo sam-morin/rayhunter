@@ -16,6 +16,7 @@ use crate::display::collection::Collection;
 use crate::display::journal::{Journal, Mark};
 use crate::display::pages::{GRAPH_SPAN, Neighbor, ScreenData, Storage, Tower, Warning};
 use crate::display::places::Places;
+use crate::display::score::{Sign, Signs};
 use crate::display::settings::ScreenSettings;
 
 /// Time between points of the signal graph
@@ -25,6 +26,10 @@ const NEIGHBOR_MAX_AGE: Duration = Duration::from_secs(60);
 const MEASURE_RATE_FOR: Duration = Duration::from_secs(10 * 60);
 const MAX_WARNINGS: usize = 10;
 const MAX_TOWERS: usize = 256;
+/// How much stronger a tower must be than the last one to stand out
+const JUMP_DB: f32 = 20.0;
+/// A tower with fewer visits is hardly known
+const KNOWN_AFTER_VISITS: u32 = 3;
 
 /// PCI and EARFCN, which together tell nearby cells apart
 type CellKey = (u16, u32);
@@ -44,8 +49,9 @@ pub struct LiveData {
     pub found_unusual_tower: bool,
     pub journal: Journal,
     pub places: Places,
-    /// Name of the Wi-Fi network that the device is connected to
-    pub ssid: Option<String>,
+    signs: Signs,
+    /// Site and signal of the last reading
+    last_serving: Option<(Instant, u32, f32)>,
     recording: Option<String>,
     /// The recording's own clock
     last_ts_ms: Option<(Instant, i64)>,
@@ -72,6 +78,8 @@ pub struct Surroundings {
     pub port: u16,
     pub settings: ScreenSettings,
     pub colorblind_mode: bool,
+    /// Whether a phone may send its location
+    pub uses_location: bool,
 }
 
 #[derive(Clone, Default)]
@@ -130,7 +138,11 @@ impl LiveData {
     /// Call this regularly.
     pub fn tick(&mut self, now: Instant) {
         let wall = rayhunter::clock::get_adjusted_now();
+        let was_dropped = self.journal.is_dropped();
         self.journal.tick(self.recording_since.is_some(), now, wall);
+        if self.journal.is_dropped() && !was_dropped {
+            self.signs.add(Sign::Dropout, now);
+        }
     }
 
     /// Bookmarks this moment.
@@ -193,11 +205,23 @@ impl LiveData {
                         self.found_new_tower = true;
                         self.journal.new_tower();
                     }
-                    if let Some(ssid) = &self.ssid
-                        && self.places.using(ssid, plmn, site, now)
-                    {
+                    if self.places.using(plmn, site, now) {
                         self.found_unusual_tower = true;
+                        self.signs.add(Sign::OddTower, now);
                     }
+                    let visits = self
+                        .collection
+                        .get(plmn, site)
+                        .map_or(0, |seen| seen.visits);
+                    if let Some((at, last_site, rsrp)) = self.last_serving
+                        && last_site != site
+                        && now.duration_since(at) <= Duration::from_secs(30)
+                        && signal.rsrp >= rsrp + JUMP_DB
+                        && visits < KNOWN_AFTER_VISITS
+                    {
+                        self.signs.add(Sign::StrongTower, now);
+                    }
+                    self.last_serving = Some((now, site, signal.rsrp));
                     self.journal.signal(Some((plmn, site)), signal.rsrp, now);
                 } else {
                     self.journal.signal(None, signal.rsrp, now);
@@ -229,6 +253,8 @@ impl LiveData {
 
     pub fn add_warning(&mut self, event: Event, time: String) {
         self.warning_count += 1;
+        self.signs
+            .add(Sign::Warning(event.event_type), Instant::now());
         self.journal.warning();
         // the same thing often happens many times in a row
         if let Some(last) = self.warnings.first_mut()
@@ -297,11 +323,10 @@ impl LiveData {
             today: self.journal.today().clone(),
             dropouts: self.journal.latest_dropouts(4),
             is_dropped: self.journal.is_dropped(),
-            place: self
-                .ssid
-                .as_ref()
-                .and_then(|ssid| self.places.get(ssid))
-                .cloned(),
+            place: self.places.current().cloned(),
+            location_age: self.places.location_age(now),
+            uses_location: surroundings.uses_location,
+            score: self.signs.score(now),
             warnings: self.warnings.clone(),
             warning_count: self.warning_count,
             colorblind_mode: surroundings.colorblind_mode,
@@ -368,6 +393,28 @@ mod tests {
 
     fn snapshot(live: &LiveData, now: Instant) -> ScreenData {
         live.snapshot(DisplayState::Recording, Surroundings::default(), now)
+    }
+
+    #[test]
+    fn test_signal_jump_to_an_unknown_tower() {
+        let start = Instant::now();
+        let mut live = LiveData::default();
+        for pci in 1..=3 {
+            let reading = Reading::Cell {
+                plmn: "311-480".to_string(),
+                tac: 1,
+                cell: (pci as u32) << 8,
+                pci,
+                earfcn: 5230,
+            };
+            live.add_measurement(measurement(reading), start);
+        }
+        let at = |secs| start + Duration::from_secs(secs);
+        live.add_measurement(measurement(Reading::Serving(signal(1, -110.0))), at(0));
+        live.add_measurement(measurement(Reading::Serving(signal(2, -95.0))), at(1));
+        assert_eq!(live.signs.score(at(1)).total, 0);
+        live.add_measurement(measurement(Reading::Serving(signal(3, -70.0))), at(2));
+        assert_eq!(live.signs.score(at(2)).reasons[0].sign, Sign::StrongTower);
     }
 
     #[test]

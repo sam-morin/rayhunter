@@ -653,8 +653,10 @@
                     <FormField id="gps_mode" label="GPS Mode">
                         {#snippet help()}
                             {#if gpsMode === GpsMode.Api}
-                                POST latitude and longitude to <code>/api/gps</code> from any device on
-                                the network. Timestamp is derived from packet capture timing.
+                                POST latitude and longitude to <code>/api/gps</code> from any device
+                                on the network. Timestamp is derived from packet capture timing. For
+                                the OwnTracks phone app, use HTTP mode and the URL
+                                <code>{location.origin}/api/gps/owntracks</code>.
                             {:else if gpsMode === GpsMode.Fixed}
                                 GPS coordinates are fixed to the values below.
                             {:else}

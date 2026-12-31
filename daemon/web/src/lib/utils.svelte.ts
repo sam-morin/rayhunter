@@ -83,6 +83,7 @@ export interface ScreenSettings {
     theme: 'ocean' | 'game_boy' | 'matrix' | 'amber';
     new_tower_popup: boolean;
     unusual_tower_alert: boolean;
+    stealth: boolean;
     night_mode: 'off' | 'from22' | 'from23' | 'from_midnight';
 }
 
