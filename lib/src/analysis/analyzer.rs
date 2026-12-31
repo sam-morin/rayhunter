@@ -474,7 +474,9 @@ impl Harness {
                     self.packet_num
                 );
                 debug!("{msg}");
-                row.skipped_message_reason = Some(msg);
+                if !err.is_expected(&gsmtap_message) {
+                    row.skipped_message_reason = Some(msg);
+                }
                 row.events = self.report_skipped_packet(packet_timestamp);
                 self.assert_events_match_analyzers(&row.events);
                 return row;
@@ -528,7 +530,9 @@ impl Harness {
         let element = match InformationElement::try_from(&gsmtap_msg) {
             Ok(element) => element,
             Err(err) => {
-                row.skipped_message_reason = Some(format!("{err:?}"));
+                if !err.is_expected(&gsmtap_msg) {
+                    row.skipped_message_reason = Some(format!("{err:?}"));
+                }
                 row.events = self.report_skipped_packet(timestamp);
                 self.assert_events_match_analyzers(&row.events);
                 return row;

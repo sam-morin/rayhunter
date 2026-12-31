@@ -18,6 +18,22 @@ pub enum InformationElementError {
     UnsupportedGsmtapType(GsmtapType),
 }
 
+impl InformationElementError {
+    /// Whether nothing is wrong with `message`, which caused this error: it's
+    /// encrypted, or it's only there for the PCAP and no analyzer looks at it.
+    pub fn is_expected(&self, message: &GsmtapMessage) -> bool {
+        match self {
+            Self::UnsupportedGsmtapType(GsmtapType::LteMacFramed) => true,
+            // The parser also says so about messages that are only signed. The
+            // security header types of ciphered ones are in 3GPP TS 24.301, 9.3.1.
+            Self::NASDecodingError(pycrate_rs::nas::ParseError::EncryptedNASMessage) => {
+                matches!(message.payload.first().map(|byte| byte >> 4), Some(2 | 4))
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum InformationElement {
     GSM,
@@ -101,5 +117,30 @@ impl TryFrom<&GsmtapMessage> for InformationElement {
                 gsmtap_msg.header.gsmtap_type,
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gsmtap::GsmtapHeader;
+
+    #[test]
+    fn test_expected_errors() {
+        let is_expected = |gsmtap_type, payload: &[u8]| {
+            let message = GsmtapMessage {
+                header: GsmtapHeader::new(gsmtap_type),
+                payload: payload.to_vec(),
+            };
+            let error = InformationElement::try_from(&message).unwrap_err();
+            error.is_expected(&message)
+        };
+        assert!(is_expected(GsmtapType::LteMacFramed, &[]));
+        let nas = GsmtapType::LteNas(LteNasSubtype::Plain);
+        let encrypted = [0x27, 1, 2, 3, 4, 5, 0xaa, 0xbb, 0xcc];
+        let only_signed = [0x37, 1, 2, 3, 4, 5, 0x07, 0x5d, 0x02];
+        assert!(is_expected(nas, &encrypted));
+        assert!(!is_expected(nas, &only_signed));
+        assert!(!is_expected(nas, &[]));
     }
 }
