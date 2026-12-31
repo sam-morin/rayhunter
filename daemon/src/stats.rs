@@ -62,6 +62,8 @@ pub struct DiskStats {
     mounted_on: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub available_bytes: Option<u64>,
+    #[serde(skip)]
+    pub total_bytes: u64,
 }
 
 impl DiskStats {
@@ -84,8 +86,8 @@ impl DiskStats {
         let used_kb = total_kb.saturating_sub(free_kb);
         let used_percent = format!(
             "{}%",
-            ((stat.f_blocks - stat.f_bfree) * 100)
-                .checked_div(stat.f_blocks)
+            ((stat.f_blocks as u64 - stat.f_bfree as u64) * 100)
+                .checked_div(stat.f_blocks as u64)
                 .unwrap_or(0)
         );
 
@@ -97,6 +99,7 @@ impl DiskStats {
             used_percent,
             mounted_on: qmdl_path.to_string(),
             available_bytes: Some(stat.f_bavail as u64 * block_size),
+            total_bytes: stat.f_blocks as u64 * block_size,
         })
     }
 }

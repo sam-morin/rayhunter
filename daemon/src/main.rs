@@ -1,5 +1,6 @@
 mod analysis;
 mod battery;
+mod cleanup;
 mod config;
 mod crypto_provider;
 mod diag;
@@ -8,6 +9,7 @@ mod error;
 mod gps;
 mod http_client;
 mod key_input;
+mod log_limit;
 mod measurements;
 mod notifications;
 mod pcap;
@@ -22,6 +24,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::battery::run_battery_notification_worker;
+use crate::cleanup::StorageLimits;
 use crate::config::{GpsMode, UiLevel, parse_args, parse_config};
 use crate::diag::run_diag_read_thread;
 use crate::display::collection::Collection;
@@ -32,6 +35,7 @@ use crate::display::player::PageSources;
 use crate::display::settings::SettingsStore;
 use crate::error::RayhunterError;
 use crate::gps::{get_gps, post_gps};
+use crate::log_limit::run_log_limit_worker;
 use crate::measurements::get_measurements;
 use crate::notifications::{NotificationService, run_notification_worker};
 use crate::pcap::get_pcap;
@@ -246,13 +250,21 @@ async fn run_with_config(
 
     let mut live_data = None;
     if !config.debug_mode {
+        run_log_limit_worker(&task_tracker, shutdown_token.clone());
+        let file = |name| Path::new(&args.config_path).with_file_name(name);
+        let journal = Journal::load(file("journal.json"));
+        let storage_limits = StorageLimits {
+            min_space_to_start_mb: config.min_space_to_start_recording_mb,
+            min_space_to_continue_mb: config.min_space_to_continue_recording_mb,
+            delete_old_below_mb: config.delete_old_recordings_below_mb,
+            bookmarked: journal.marked_recordings(),
+        };
         let live = (config.ui_level == UiLevel::Pages
             && matches!(config.device, Device::Orbic | Device::Moxee))
         .then(|| {
-            let file = |name| Path::new(&args.config_path).with_file_name(name);
             SharedLiveData::new(
                 Collection::load(file("towers.json")),
-                Journal::load(file("journal.json")),
+                journal,
                 Places::load(file("places.json")),
             )
         });
@@ -274,8 +286,7 @@ async fn run_with_config(
             analysis_tx.clone(),
             config.analyzers.clone(),
             notification_service.new_handler(),
-            config.min_space_to_start_recording_mb,
-            config.min_space_to_continue_recording_mb,
+            storage_limits,
             config.gps_mode,
             gps_fixed_coords,
             live.clone(),

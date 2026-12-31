@@ -1,5 +1,6 @@
 pub mod analysis;
 pub mod battery;
+pub mod cleanup;
 pub mod config;
 pub mod crypto_provider;
 pub mod diag;
@@ -8,6 +9,7 @@ pub mod error;
 pub mod gps;
 pub mod http_client;
 pub mod key_input;
+pub mod log_limit;
 pub mod measurements;
 pub mod notifications;
 pub mod pcap;

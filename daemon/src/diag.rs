@@ -30,6 +30,7 @@ use rayhunter::measurements;
 use rayhunter::qmdl::QmdlWriter;
 
 use crate::analysis::{AnalysisCtrlMessage, AnalysisWriter};
+use crate::cleanup::{StorageLimits, make_space};
 use crate::config::GpsMode;
 use crate::display;
 use crate::display::live::SharedLiveData;
@@ -39,6 +40,9 @@ use crate::server::ServerState;
 use crate::stats::DiskStats;
 
 const DISK_CHECK_BYTES_INTERVAL: usize = 256 * 1024;
+/// The current recording can't be deleted, so if old ones are, a new one starts
+/// at this size. That's about 16 hours on the Orbic.
+const MAX_RECORDING_BYTES: usize = 10 * 1024 * 1024;
 
 pub enum DiagDeviceCtrlMessage {
     StopRecording,
@@ -65,8 +69,7 @@ pub struct DiagTask {
     analyzer_config: AnalyzerConfig,
     device: Device,
     notification_channel: tokio::sync::mpsc::Sender<Notification>,
-    min_space_to_start_mb: u64,
-    min_space_to_continue_mb: u64,
+    storage_limits: StorageLimits,
     gps_mode: GpsMode,
     gps_fixed_coords: Option<(f64, f64)>,
     state: DiagState,
@@ -84,6 +87,11 @@ enum DiagState {
         analysis_writer: Box<AnalysisWriter>,
     },
     Stopped,
+}
+
+fn current_name(qmdl_store: &RecordingStore) -> Option<String> {
+    let (_, entry) = qmdl_store.get_current_entry()?;
+    Some(entry.name.clone())
 }
 
 enum DiskSpaceCheck {
@@ -120,8 +128,7 @@ impl DiagTask {
         analyzer_config: AnalyzerConfig,
         device: Device,
         notification_channel: tokio::sync::mpsc::Sender<Notification>,
-        min_space_to_start_mb: u64,
-        min_space_to_continue_mb: u64,
+        storage_limits: StorageLimits,
         gps_mode: GpsMode,
         gps_fixed_coords: Option<(f64, f64)>,
         live: Option<SharedLiveData>,
@@ -132,8 +139,7 @@ impl DiagTask {
             analyzer_config,
             device,
             notification_channel,
-            min_space_to_start_mb,
-            min_space_to_continue_mb,
+            storage_limits,
             gps_mode,
             gps_fixed_coords,
             state: DiagState::Stopped,
@@ -151,15 +157,16 @@ impl DiagTask {
         self.bytes_since_space_check = 0;
         self.low_space_warned = false;
 
+        self.delete_old_recordings(qmdl_store).await;
         match check_disk_space(
             &qmdl_store.path,
-            self.min_space_to_start_mb,
-            self.min_space_to_continue_mb,
+            self.storage_limits.min_space_to_start_mb,
+            self.storage_limits.min_space_to_continue_mb,
         ) {
             DiskSpaceCheck::Critical(mb) | DiskSpaceCheck::Warning(mb) => {
                 return Err(RecordingStoreError::InsufficientDiskSpace(
                     mb,
-                    self.min_space_to_start_mb,
+                    self.storage_limits.min_space_to_start_mb,
                 ));
             }
             DiskSpaceCheck::Ok(mb) => {
@@ -168,6 +175,26 @@ impl DiagTask {
             DiskSpaceCheck::Failed => {}
         }
 
+        self.open_recording(qmdl_store).await?;
+        if let Some(live) = &self.live {
+            live.lock()
+                .recording_started(current_name(qmdl_store), Instant::now());
+        }
+        self.update_live_storage(qmdl_store);
+        if let Err(e) = self
+            .ui_update_sender
+            .send(display::DisplayState::Recording)
+            .await
+        {
+            warn!("couldn't send ui update message: {e}");
+        }
+        Ok(())
+    }
+
+    async fn open_recording(
+        &mut self,
+        qmdl_store: &mut RecordingStore,
+    ) -> Result<(), RecordingStoreError> {
         let (qmdl_gz_file, analysis_file) = qmdl_store.new_entry(self.gps_mode).await?;
 
         // For fixed-mode sessions, write the configured coordinates to the storage
@@ -208,25 +235,11 @@ impl DiagTask {
             qmdl_writer,
             analysis_writer: Box::new(analysis_writer),
         };
-
-        if let Some(live) = &self.live {
-            let name = qmdl_store
-                .get_current_entry()
-                .map(|(_, entry)| entry.name.clone());
-            live.lock().recording_started(name, Instant::now());
-        }
-        if let Err(e) = self
-            .ui_update_sender
-            .send(display::DisplayState::Recording)
-            .await
-        {
-            warn!("couldn't send ui update message: {e}");
-        }
         Ok(())
     }
 
-    /// Stop recording, optionally annotating the entry with a reason.
-    async fn stop(&mut self, qmdl_store: &mut RecordingStore, reason: Option<String>) {
+    /// Closes the files of the current recording, optionally with a reason.
+    async fn finish_recording(&mut self, qmdl_store: &mut RecordingStore, reason: Option<String>) {
         self.stop_current_recording(qmdl_store).await;
         if let Some(reason) = reason
             && let Err(e) = qmdl_store.set_current_stop_reason(reason).await
@@ -246,6 +259,11 @@ impl DiagTask {
         if let Err(e) = qmdl_store.close_current_entry().await {
             error!("couldn't close current entry: {e}");
         }
+    }
+
+    /// Stop recording, optionally annotating the entry with a reason.
+    async fn stop(&mut self, qmdl_store: &mut RecordingStore, reason: Option<String>) {
+        self.finish_recording(qmdl_store, reason).await;
         if let Some(live) = &self.live {
             live.lock().recording_stopped();
         }
@@ -255,6 +273,67 @@ impl DiagTask {
             .await
         {
             warn!("couldn't send ui update message: {e}");
+        }
+    }
+
+    /// Goes on in a new recording. The screen keeps showing earlier warnings.
+    async fn continue_in_new_recording(&mut self, qmdl_store: &mut RecordingStore) {
+        info!("the recording is long, starting a new one");
+        self.finish_recording(qmdl_store, None).await;
+        match self.open_recording(qmdl_store).await {
+            Ok(()) => {
+                if let Some(live) = &self.live {
+                    live.lock()
+                        .recording_continued(current_name(qmdl_store), Instant::now());
+                }
+            }
+            Err(e) => {
+                let reason = format!("Couldn't start the next recording: {e}");
+                error!("{reason}");
+                self.notification_channel
+                    .send(Notification::new(NotificationType::Warning, reason, None))
+                    .await
+                    .ok();
+                self.stop(qmdl_store, None).await;
+            }
+        }
+    }
+
+    async fn delete_old_recordings(&mut self, qmdl_store: &mut RecordingStore) {
+        if !self.storage_limits.deletes_old() {
+            return;
+        }
+        let Some(path) = qmdl_store.path.to_str() else {
+            return;
+        };
+        let free = match DiskStats::new(path) {
+            Ok(stats) => stats.available_bytes,
+            Err(e) => {
+                warn!("not deleting old recordings, as the free space is unknown: {e}");
+                None
+            }
+        };
+        let Some(free) = free else {
+            return;
+        };
+        let bookmarked = match &self.live {
+            Some(live) => live.lock().journal.marked_recordings(),
+            None => vec![],
+        };
+        if make_space(qmdl_store, &self.storage_limits, &bookmarked, free).await > 0 {
+            self.update_live_storage(qmdl_store);
+        }
+    }
+
+    fn update_live_storage(&self, qmdl_store: &RecordingStore) {
+        if let Some(live) = &self.live {
+            let entries = &qmdl_store.manifest.entries;
+            let total = entries.iter().map(|e| e.qmdl_size_bytes as u64).sum();
+            let current = qmdl_store
+                .get_current_entry()
+                .map(|(_, entry)| entry.qmdl_size_bytes as u64);
+            live.lock()
+                .stored(entries.len(), total, current, Instant::now());
         }
     }
 
@@ -270,6 +349,7 @@ impl DiagTask {
         if let Err(e) = res.as_ref() {
             error!("Error deleting QMDL entry {e}");
         }
+        self.update_live_storage(qmdl_store);
         res
     }
 
@@ -282,6 +362,7 @@ impl DiagTask {
         if let Err(e) = res.as_ref() {
             error!("Error deleting QMDL entries {e}");
         }
+        self.update_live_storage(qmdl_store);
         res
     }
 
@@ -345,6 +426,55 @@ impl DiagTask {
         }
     }
 
+    /// Makes space and splits long recordings, or stops if there's no space.
+    async fn check_storage(&mut self, qmdl_store: &mut RecordingStore) {
+        self.delete_old_recordings(qmdl_store).await;
+        match check_disk_space(
+            &qmdl_store.path,
+            self.storage_limits.min_space_to_start_mb,
+            self.storage_limits.min_space_to_continue_mb,
+        ) {
+            DiskSpaceCheck::Critical(mb) => {
+                let reason = format!(
+                    "Disk space critically low ({}MB free), recording stopped automatically",
+                    mb
+                );
+                error!("{reason}");
+
+                self.notification_channel
+                    .send(Notification::new(
+                        NotificationType::Warning,
+                        reason.clone(),
+                        None,
+                    ))
+                    .await
+                    .ok();
+
+                self.stop(qmdl_store, Some(reason)).await;
+                return;
+            }
+            DiskSpaceCheck::Warning(mb) if !self.low_space_warned => {
+                self.low_space_warned = true;
+                warn!("Disk space low: {}MB remaining", mb);
+                self.notification_channel
+                    .send(Notification::new(
+                        NotificationType::Warning,
+                        format!("Disk space low: {}MB free", mb),
+                        Some(Duration::from_secs(30)),
+                    ))
+                    .await
+                    .ok();
+            }
+            _ => {}
+        }
+        let is_long = qmdl_store
+            .get_current_entry()
+            .is_some_and(|(_, entry)| entry.qmdl_size_bytes >= MAX_RECORDING_BYTES);
+        if is_long && self.storage_limits.deletes_old() {
+            self.continue_in_new_recording(qmdl_store).await;
+        }
+    }
+
     async fn process_container(
         &mut self,
         qmdl_store: &mut RecordingStore,
@@ -354,6 +484,12 @@ impl DiagTask {
             debug!("skipping non-userspace diag messages...");
             return;
         }
+        if matches!(self.state, DiagState::Recording { .. })
+            && self.bytes_since_space_check >= DISK_CHECK_BYTES_INTERVAL
+        {
+            self.bytes_since_space_check = 0;
+            self.check_storage(qmdl_store).await;
+        }
         // keep track of how many bytes were written to the QMDL file so we can read
         // a valid block of data from it in the HTTP server
         if let DiagState::Recording {
@@ -361,48 +497,6 @@ impl DiagTask {
             analysis_writer,
         } = &mut self.state
         {
-            if self.bytes_since_space_check >= DISK_CHECK_BYTES_INTERVAL {
-                self.bytes_since_space_check = 0;
-                match check_disk_space(
-                    &qmdl_store.path,
-                    self.min_space_to_start_mb,
-                    self.min_space_to_continue_mb,
-                ) {
-                    DiskSpaceCheck::Critical(mb) => {
-                        let reason = format!(
-                            "Disk space critically low ({}MB free), recording stopped automatically",
-                            mb
-                        );
-                        error!("{reason}");
-
-                        self.notification_channel
-                            .send(Notification::new(
-                                NotificationType::Warning,
-                                reason.clone(),
-                                None,
-                            ))
-                            .await
-                            .ok();
-
-                        self.stop(qmdl_store, Some(reason)).await;
-                        return;
-                    }
-                    DiskSpaceCheck::Warning(mb) if !self.low_space_warned => {
-                        self.low_space_warned = true;
-                        warn!("Disk space low: {}MB remaining", mb);
-                        self.notification_channel
-                            .send(Notification::new(
-                                NotificationType::Warning,
-                                format!("Disk space low: {}MB free", mb),
-                                Some(Duration::from_secs(30)),
-                            ))
-                            .await
-                            .ok();
-                    }
-                    _ => {}
-                }
-            }
-
             if let Err(e) = qmdl_writer.write_container(&container).await {
                 let reason = format!("failed to write to QMDL (disk full?): {e}");
                 error!("{reason}");
@@ -454,6 +548,7 @@ impl DiagTask {
                 .map(|event| event.event_type)
                 .max()
                 .unwrap_or(EventType::Informational);
+            self.update_live_storage(qmdl_store);
             if let Some(live) = &self.live {
                 let time = rayhunter::clock::get_adjusted_now().format("%H:%M");
                 for event in warnings {
@@ -501,8 +596,7 @@ pub fn run_diag_read_thread(
     analysis_sender: Sender<AnalysisCtrlMessage>,
     analyzer_config: AnalyzerConfig,
     notification_channel: tokio::sync::mpsc::Sender<Notification>,
-    min_space_to_start_mb: u64,
-    min_space_to_continue_mb: u64,
+    storage_limits: StorageLimits,
     gps_mode: GpsMode,
     gps_fixed_coords: Option<(f64, f64)>,
     live: Option<SharedLiveData>,
@@ -521,8 +615,7 @@ pub fn run_diag_read_thread(
             analyzer_config,
             device.clone(),
             notification_channel,
-            min_space_to_start_mb,
-            min_space_to_continue_mb,
+            storage_limits,
             gps_mode,
             gps_fixed_coords,
             live,
@@ -814,4 +907,68 @@ pub async fn get_analysis_report(
     let headers = [(CONTENT_TYPE, "application/x-ndjson")];
     let body = Body::from_stream(normalized_stream);
     Ok((headers, body).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn test_long_recording_continues_in_a_new_one() {
+        for (delete_old_below_mb, expected) in [(0, 1), (1, 2)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = RecordingStore::create(dir.path()).await.unwrap();
+            let (ui_tx, mut ui_rx) = mpsc::channel(8);
+            let (analysis_tx, mut analysis_rx) = mpsc::channel(8);
+            let (notification_tx, mut notification_rx) = mpsc::channel(8);
+            let live = SharedLiveData::default();
+            let mut task = DiagTask::new(
+                ui_tx,
+                analysis_tx,
+                AnalyzerConfig::default(),
+                Device::Orbic,
+                notification_tx,
+                StorageLimits {
+                    delete_old_below_mb,
+                    ..Default::default()
+                },
+                GpsMode::Disabled,
+                None,
+                Some(live.clone()),
+            );
+            task.start(&mut store).await.unwrap();
+            assert!(matches!(
+                ui_rx.try_recv(),
+                Ok(display::DisplayState::Recording)
+            ));
+            let first = current_name(&store).unwrap();
+
+            task.check_storage(&mut store).await;
+            assert_eq!(current_name(&store).as_ref(), Some(&first));
+
+            // recordings are named after the second in which they start
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            store.manifest.entries[0].qmdl_size_bytes = MAX_RECORDING_BYTES;
+            task.max_type_seen = EventType::High;
+            task.check_storage(&mut store).await;
+            assert_eq!(store.manifest.entries.len(), expected);
+            assert_eq!(store.current_entry, Some(expected - 1));
+            assert!(matches!(task.state, DiagState::Recording { .. }));
+            assert_eq!(
+                live.lock().mark(Instant::now()).recording,
+                current_name(&store)
+            );
+            // the screen still shows the warning
+            assert_eq!(task.max_type_seen, EventType::High);
+            assert!(ui_rx.try_recv().is_err());
+            assert!(notification_rx.try_recv().is_err());
+            match analysis_rx.try_recv() {
+                Ok(AnalysisCtrlMessage::RecordingFinished(name)) => {
+                    assert_eq!((name, expected), (first, 2))
+                }
+                _ => assert_eq!(expected, 1),
+            }
+        }
+    }
 }

@@ -20,12 +20,13 @@ use crate::display::DisplayState;
 use crate::display::buttons::{Key, KeyEvent, run_button_threads};
 use crate::display::collection;
 use crate::display::generic_framebuffer::GenericFramebuffer;
-use crate::display::live::{SharedLiveData, Surroundings};
+use crate::display::live::{Disk, SharedLiveData, Surroundings};
 use crate::display::pages::{
     Page, SETTINGS_ROWS, Warning, render, render_alert, render_marked, render_menu_hint,
     render_new_tower, render_settings, render_unusual_tower,
 };
 use crate::display::settings::{ScreenSettings, SettingsStore, StayOn};
+use crate::stats::DiskStats;
 
 /// How long each page shows if nobody presses anything
 const ROTATE_EVERY: Duration = Duration::from_secs(10);
@@ -429,6 +430,22 @@ impl ScreenPower {
     }
 }
 
+fn read_disk(config: &Config) -> Option<Disk> {
+    let stats = DiskStats::new(&config.qmdl_store_path).ok()?;
+    let deletes_old = config.delete_old_recordings_below_mb > 0;
+    let limit_mb = if deletes_old {
+        config.delete_old_recordings_below_mb
+    } else {
+        config.min_space_to_continue_recording_mb
+    };
+    Some(Disk {
+        total: stats.total_bytes,
+        free: stats.available_bytes?,
+        limit: limit_mb * 1024 * 1024,
+        deletes_old,
+    })
+}
+
 /// Where the pages get what they show
 pub struct PageSources {
     pub live: SharedLiveData,
@@ -448,7 +465,7 @@ pub fn run_pages(
     let (grab_tx, grab_rx) = watch::channel(false);
     run_button_threads(task_tracker, shutdown_token.clone(), key_tx, grab_rx);
 
-    let device = config.device.clone();
+    let config = config.clone();
     let mut around = Surroundings {
         port: config.port,
         colorblind_mode: config.colorblind_mode,
@@ -479,8 +496,9 @@ pub fn run_pages(
             let now = Instant::now();
             if battery_read_at.is_none_or(|at| at.elapsed() >= BATTERY_REFRESH) {
                 // the battery worker already logs errors
-                around.battery = get_battery_status(&device).await.ok();
+                around.battery = get_battery_status(&config.device).await.ok();
                 player.is_plugged_in = around.battery.as_ref().is_some_and(|b| b.is_plugged_in);
+                around.disk = read_disk(&config);
                 battery_read_at = Some(now);
             }
             player.settings = settings.get();

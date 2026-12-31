@@ -14,13 +14,15 @@ use wifi_station::WifiStatus;
 use crate::display::DisplayState;
 use crate::display::collection::Collection;
 use crate::display::journal::{Journal, Mark};
-use crate::display::pages::{GRAPH_SPAN, Neighbor, ScreenData, Tower, Warning};
+use crate::display::pages::{GRAPH_SPAN, Neighbor, ScreenData, Storage, Tower, Warning};
 use crate::display::places::Places;
 use crate::display::settings::ScreenSettings;
 
 /// Time between points of the signal graph
 const SIGNAL_INTERVAL: Duration = Duration::from_secs(5);
 const NEIGHBOR_MAX_AGE: Duration = Duration::from_secs(60);
+/// How much must be recorded to tell how fast the storage fills up
+const MEASURE_RATE_FOR: Duration = Duration::from_secs(10 * 60);
 const MAX_WARNINGS: usize = 10;
 const MAX_TOWERS: usize = 256;
 
@@ -47,12 +49,25 @@ pub struct LiveData {
     recording: Option<String>,
     /// The recording's own clock
     last_ts_ms: Option<(Instant, i64)>,
+    recordings: usize,
+    recordings_bytes: u64,
+    bytes_per_hour: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Disk {
+    pub total: u64,
+    pub free: u64,
+    /// Free bytes at which old recordings are deleted, or recording stops
+    pub limit: u64,
+    pub deletes_old: bool,
 }
 
 /// The part of what's on the screen that doesn't come from the recording
 #[derive(Clone, Default)]
 pub struct Surroundings {
     pub battery: Option<BatteryState>,
+    pub disk: Option<Disk>,
     pub wifi: WifiStatus,
     pub port: u16,
     pub settings: ScreenSettings,
@@ -81,12 +96,29 @@ impl SharedLiveData {
 
 impl LiveData {
     pub fn recording_started(&mut self, name: Option<String>, now: Instant) {
-        self.recording_since = Some(now);
-        self.recording = name;
+        self.recording_continued(name, now);
         self.last_ts_ms = None;
         self.journal.recording_started();
         self.warnings.clear();
         self.warning_count = 0;
+    }
+
+    /// The last recording got long, so this one goes on where it ended.
+    pub fn recording_continued(&mut self, name: Option<String>, now: Instant) {
+        self.recording_since = Some(now);
+        self.recording = name;
+    }
+
+    /// Tells how much is stored, all in bytes.
+    pub fn stored(&mut self, recordings: usize, total: u64, current: Option<u64>, now: Instant) {
+        self.recordings = recordings;
+        self.recordings_bytes = total;
+        if let (Some(current), Some(since)) = (current, self.recording_since) {
+            let time = now.duration_since(since);
+            if time >= MEASURE_RATE_FOR && current > 0 {
+                self.bytes_per_hour = Some(current as f64 * 3600.0 / time.as_secs_f64());
+            }
+        }
     }
 
     pub fn recording_stopped(&mut self) {
@@ -256,6 +288,12 @@ impl LiveData {
             wifi: surroundings.wifi,
             port: surroundings.port,
             settings: surroundings.settings,
+            storage: surroundings.disk.map(|disk| Storage {
+                disk,
+                recordings: self.recordings,
+                recordings_bytes: self.recordings_bytes,
+                bytes_per_hour: self.bytes_per_hour,
+            }),
             today: self.journal.today().clone(),
             dropouts: self.journal.latest_dropouts(4),
             is_dropped: self.journal.is_dropped(),
@@ -289,6 +327,36 @@ mod tests {
 
     fn measurement(reading: Reading) -> Measurement {
         Measurement { ts_ms: 0, reading }
+    }
+
+    #[test]
+    fn test_storage_rate() {
+        let start = Instant::now();
+        let mut live = LiveData::default();
+        let minutes = |m: u64| start + Duration::from_secs(m * 60);
+        live.recording_started(None, start);
+        live.stored(3, 900, Some(100), minutes(5));
+        assert_eq!(live.bytes_per_hour, None);
+        live.stored(3, 1300, Some(500), minutes(30));
+        assert_eq!(live.bytes_per_hour, Some(1000.0));
+        // a new one keeps the last known rate until it's long enough
+        live.recording_continued(Some("next".to_string()), minutes(40));
+        live.stored(4, 1310, Some(10), minutes(41));
+        assert_eq!(live.bytes_per_hour, Some(1000.0));
+        assert_eq!((live.recordings, live.recordings_bytes), (4, 1310));
+    }
+
+    #[test]
+    fn test_warnings_stay_in_the_next_recording() {
+        let now = Instant::now();
+        let mut live = LiveData::default();
+        live.recording_started(Some("a".to_string()), now);
+        live.add_warning(event("x"), "10:00".to_string());
+        live.recording_continued(Some("b".to_string()), now);
+        assert_eq!(live.warning_count, 1);
+        assert_eq!(live.mark(now).recording.as_deref(), Some("b"));
+        live.recording_started(Some("c".to_string()), now);
+        assert_eq!(live.warning_count, 0);
     }
 
     fn event(message: &str) -> Event {

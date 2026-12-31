@@ -377,6 +377,36 @@
                             class="form-control w-full"
                         />
                     </FormField>
+
+                    <CheckboxField
+                        id="delete_old_recordings"
+                        label="Delete the oldest recordings when storage runs low"
+                        bind:checked={
+                            () => (config?.delete_old_recordings_below_mb ?? 0) > 0,
+                            (checked) => {
+                                if (config) {
+                                    config.delete_old_recordings_below_mb = checked ? 40 : 0;
+                                }
+                            }
+                        }
+                        help="Those with a warning or bookmark go last. Long recordings are split, so that there's always an old one to delete. Deleted recordings can't be restored."
+                    />
+
+                    {#if config.delete_old_recordings_below_mb > 0}
+                        <FormField
+                            id="delete_old_recordings_below_mb"
+                            label="Space to Keep Free (MB)"
+                            help="The oldest recordings are deleted if less than this is free"
+                        >
+                            <input
+                                id="delete_old_recordings_below_mb"
+                                type="number"
+                                min="1"
+                                bind:value={config.delete_old_recordings_below_mb}
+                                class="form-control w-full"
+                            />
+                        </FormField>
+                    {/if}
                 </div>
 
                 <div class="border-t border-gray-200 dark:border-gray-700 pt-4 mt-6 space-y-3">

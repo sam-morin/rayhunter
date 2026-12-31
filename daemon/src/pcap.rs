@@ -9,11 +9,12 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::http::header::CONTENT_TYPE;
 use axum::response::{IntoResponse, Response};
-use log::error;
+use log::{debug, error, warn};
 use rayhunter::gsmtap::parser as gsmtap_parser;
 use rayhunter::pcap::{GpsPoint, GsmtapPcapWriter};
 use rayhunter::qmdl::QmdlMessageReader;
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, duplex};
 use tokio_util::io::ReaderStream;
@@ -111,6 +112,17 @@ pub(crate) async fn load_gps_records_for_entry(
     }
 }
 
+/// Whether an error is of a kind that wasn't logged yet. Each export of a
+/// recording runs into the same ones again, which would fill the log.
+fn is_new_problem(error: &str) -> bool {
+    static KNOWN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    const MAX_KNOWN: usize = 50;
+    // the bytes of the message follow
+    let kind = error.split(", [").next().unwrap_or(error);
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    known.len() < MAX_KNOWN && known.insert(kind.to_string())
+}
+
 fn record_timestamp(r: &GpsRecord) -> i64 {
     r.latest_packet_timestamp.unwrap_or(i64::MIN)
 }
@@ -165,7 +177,14 @@ where
                         .await?;
                 }
             }
-            Err(e) => error!("error parsing message: {e:?}"),
+            Err(e) => {
+                let error = format!("{e:?}");
+                if is_new_problem(&error) {
+                    warn!("error parsing message, more like it won't be logged: {error}");
+                } else {
+                    debug!("error parsing message: {error}");
+                }
+            }
         }
     }
 
@@ -183,6 +202,13 @@ mod tests {
             lat,
             lon,
         }
+    }
+
+    #[test]
+    fn test_problems_are_logged_once() {
+        assert!(is_new_problem("Test(\"field a\", [1, 2])"));
+        assert!(!is_new_problem("Test(\"field a\", [3, 4])"));
+        assert!(is_new_problem("Test(\"field b\", [1, 2])"));
     }
 
     #[test]

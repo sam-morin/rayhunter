@@ -186,6 +186,11 @@ impl Journal {
         &self.saved.marks
     }
 
+    pub fn marked_recordings(&self) -> Vec<String> {
+        let marks = self.saved.marks.iter();
+        marks.filter_map(|mark| mark.recording.clone()).collect()
+    }
+
     /// Latest first
     pub fn latest_dropouts(&self, count: usize) -> Vec<Dropout> {
         let dropouts = self.saved.dropouts.iter().rev();

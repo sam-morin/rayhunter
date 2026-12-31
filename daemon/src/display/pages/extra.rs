@@ -215,6 +215,65 @@ pub(super) fn dropouts(canvas: &mut Canvas, data: &ScreenData) {
     }
 }
 
+pub(super) fn storage(canvas: &mut Canvas, data: &ScreenData) {
+    let Some(storage) = &data.storage else {
+        canvas.header("STORAGE", BLUE, data);
+        canvas.text_center("Free space unknown", 56, &FONT_6X10, DIM);
+        return;
+    };
+    let disk = &storage.disk;
+    let left = storage.time_left();
+    let day = Duration::from_secs(24 * 60 * 60);
+    let is_low = disk.free <= disk.limit || left.is_some_and(|left| left < day);
+    // running into the limit is normal if old recordings make space
+    let color = if is_low && !disk.deletes_old {
+        RED
+    } else {
+        data.good()
+    };
+    canvas.header("STORAGE", color, data);
+
+    let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+    let free = format!("{:.0} MB", mb(disk.free));
+    canvas.text(&free, 5, 19, &FONT_10X20, TEXT);
+    let x = 10 + free.len() as i32 * 10;
+    canvas.text("free", x, 26, &FONT_6X10, DIM);
+    let width = W - 10;
+    let used = disk.total.saturating_sub(disk.free) as f64 / disk.total.max(1) as f64;
+    canvas.rect(5, 41, width, 8, GRID);
+    canvas.rect(5, 41, (used * width as f64).round() as i32, 8, color);
+
+    let rows = [
+        ("recordings", storage.recordings.to_string()),
+        (
+            "they use",
+            format!("{:.1} MB", mb(storage.recordings_bytes)),
+        ),
+        (
+            "room for",
+            match left {
+                Some(left) if left >= day => {
+                    format!("{} days", left.as_secs() / day.as_secs())
+                }
+                Some(left) => duration_text(left),
+                None => "measuring".to_string(),
+            },
+        ),
+    ];
+    for (i, (label, value)) in rows.iter().enumerate() {
+        let y = 55 + i as i32 * 14;
+        canvas.text(label, 5, y, &FONT_6X10, DIM);
+        canvas.text_right(value, W - 5, y, &FONT_6X10, TEXT);
+        canvas.rect(5, y + 11, W - 10, 1, PANEL);
+    }
+    let then = if disk.deletes_old {
+        "then the oldest go"
+    } else {
+        "then recording stops"
+    };
+    canvas.text_center(then, 104, &FONT_5X8, YELLOW);
+}
+
 pub(super) fn network(canvas: &mut Canvas, data: &ScreenData) {
     canvas.header("NETWORK", BLUE, data);
     let (state, color) = match data.wifi.state {

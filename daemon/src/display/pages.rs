@@ -22,6 +22,7 @@ use crate::battery::{BatteryState, LOW_BATTERY_LEVEL};
 use crate::display::DisplayState;
 use crate::display::collection::SeenTower;
 use crate::display::journal::{Dropout, Today};
+use crate::display::live::Disk;
 use crate::display::places::Place;
 use crate::display::settings::{ScreenSettings, Theme};
 
@@ -63,13 +64,14 @@ pub enum Page {
     Today,
     Dropouts,
     Warnings,
+    Storage,
     Network,
     Qr,
     Settings,
 }
 
 impl Page {
-    pub const ALL: [Page; 12] = [
+    pub const ALL: [Page; 13] = [
         Page::Home,
         Page::Tower,
         Page::Signal,
@@ -79,6 +81,7 @@ impl Page {
         Page::Today,
         Page::Dropouts,
         Page::Warnings,
+        Page::Storage,
         Page::Network,
         Page::Qr,
         Page::Settings,
@@ -93,7 +96,9 @@ impl Page {
     pub fn next_automatic(self) -> Page {
         let next = self.next();
         match next {
-            Page::Hunt | Page::Network | Page::Qr | Page::Settings => next.next_automatic(),
+            Page::Hunt | Page::Storage | Page::Network | Page::Qr | Page::Settings => {
+                next.next_automatic()
+            }
             _ => next,
         }
     }
@@ -127,6 +132,25 @@ pub struct Neighbor {
     pub rsrp: f32,
 }
 
+#[derive(Clone)]
+pub struct Storage {
+    pub disk: Disk,
+    pub recordings: usize,
+    pub recordings_bytes: u64,
+    /// How fast the current recording grows, once that's known
+    pub bytes_per_hour: Option<f64>,
+}
+
+impl Storage {
+    /// How long until old recordings are deleted, or recording stops
+    fn time_left(&self) -> Option<Duration> {
+        let bytes = self.disk.free.saturating_sub(self.disk.limit) as f64;
+        let hours = bytes / self.bytes_per_hour.filter(|rate| *rate > 0.0)?;
+        // no more than ten years, as a Duration can't be endless
+        Some(Duration::from_secs_f64(hours.min(87_600.0) * 3600.0))
+    }
+}
+
 pub struct ScreenData {
     pub state: DisplayState,
     pub battery: Option<BatteryState>,
@@ -147,6 +171,7 @@ pub struct ScreenData {
     /// Of the web page
     pub port: u16,
     pub settings: ScreenSettings,
+    pub storage: Option<Storage>,
     pub today: Today,
     /// Latest first
     pub dropouts: Vec<Dropout>,
@@ -416,11 +441,14 @@ impl Canvas {
         }
     }
 
+    const DOTS_WIDTH: i32 = Page::ALL.len() as i32 * 8 - 4;
+
     /// Shows which page this is.
     fn dots(&mut self, page: Page) {
         for (i, p) in Page::ALL.into_iter().enumerate() {
             let color = if p == page { TEXT } else { GRID };
-            let at = Point::new(W / 2 - 46 + i as i32 * 8, W - 5);
+            let left = W / 2 - Self::DOTS_WIDTH / 2;
+            let at = Point::new(left + i as i32 * 8, W - 5);
             let Ok(()) = Circle::new(at, 4)
                 .into_styled(PrimitiveStyle::with_fill(color))
                 .draw(self);
@@ -532,6 +560,7 @@ pub fn render(page: Page, data: &ScreenData, frame: u32) -> Canvas {
         Page::Today => extra::today(&mut canvas, data),
         Page::Dropouts => extra::dropouts(&mut canvas, data),
         Page::Warnings => warnings(&mut canvas, data),
+        Page::Storage => extra::storage(&mut canvas, data),
         Page::Network => extra::network(&mut canvas, data),
         Page::Qr => {
             extra::qr(&mut canvas, data);
@@ -831,6 +860,17 @@ mod tests {
             },
             port: 8080,
             settings: ScreenSettings::default(),
+            storage: Some(Storage {
+                disk: Disk {
+                    total: 215 << 20,
+                    free: 189 << 20,
+                    limit: 40 << 20,
+                    deletes_old: true,
+                },
+                recordings: 32,
+                recordings_bytes: 3_670_000,
+                bytes_per_hour: Some(650_000.0),
+            }),
             today: Today {
                 day: "2026-12-30".to_string(),
                 recorded_ms: 11_520_000,
@@ -898,15 +938,41 @@ mod tests {
             collected: 0,
             latest_towers: vec![],
             wifi: WifiStatus::default(),
+            storage: None,
             today: Today::default(),
             dropouts: vec![],
             ..sample()
         }
     }
 
+    /// No space left, and nothing is deleted
+    fn full() -> ScreenData {
+        let mut data = sample();
+        let storage = data.storage.as_mut().unwrap();
+        storage.disk.free = 0;
+        storage.disk.limit = 1 << 20;
+        storage.disk.deletes_old = false;
+        data
+    }
+
+    #[test]
+    fn test_time_left() {
+        let mut storage = sample().storage.unwrap();
+        storage.disk.free = 41 << 20;
+        storage.bytes_per_hour = Some((1 << 20) as f64 / 2.0);
+        assert_eq!(storage.time_left(), Some(Duration::from_secs(7200)));
+        storage.disk.free = 0;
+        assert_eq!(storage.time_left(), Some(Duration::ZERO));
+        storage.bytes_per_hour = Some(f64::MIN_POSITIVE);
+        storage.disk.free = u64::MAX;
+        assert!(storage.time_left().is_some());
+        storage.bytes_per_hour = None;
+        assert_eq!(storage.time_left(), None);
+    }
+
     #[test]
     fn test_every_page_draws_with_any_data() {
-        for data in [sample(), paused(), alarmed(), empty()] {
+        for data in [sample(), paused(), alarmed(), empty(), full()] {
             for page in Page::ALL {
                 for frame in [0, 1, 7, u32::MAX / 4] {
                     let canvas = render(page, &data, frame);
@@ -963,6 +1029,8 @@ mod tests {
         save("dropouts", render(Page::Dropouts, &sample(), 0));
         save("unusual", render_unusual_tower(&sample(), 0));
         save("marked", render_marked(&sample()));
+        save("storage", render(Page::Storage, &sample(), 0));
+        save("storage-full", render(Page::Storage, &full(), 0));
         save("network", render(Page::Network, &sample(), 0));
         save("qr", render(Page::Qr, &sample(), 0));
         save("settings", render_settings(&sample(), Some(0)));

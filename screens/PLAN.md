@@ -46,6 +46,7 @@ connecting. The watchdog fixed it, but took about 2.5 minutes.
 
 - [x] Today: recording time, towers, warnings, dropouts and bookmarks
 - [x] Dropouts: when the modem reported no signal for 30 seconds or more
+- [x] Storage: free space, recordings, and how many days are left
 - [x] Night mode: only a serious warning turns the screen on
 - [x] Bookmarks: hold Menu on the Today page, or use the web page
 

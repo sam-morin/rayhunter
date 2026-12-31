@@ -90,6 +90,8 @@ pub struct Config {
     pub min_space_to_start_recording_mb: u64,
     /// Minimum disk space required to continue a recording
     pub min_space_to_continue_recording_mb: u64,
+    /// Delete the oldest recordings when less than this is free. 0 means never.
+    pub delete_old_recordings_below_mb: u64,
     /// GPS mode
     pub gps_mode: GpsMode,
     /// Fixed latitude used when gps_mode=1
@@ -162,6 +164,7 @@ impl Default for Config {
             clock_sync_mode: ClockSyncMode::Prompt,
             min_space_to_start_recording_mb: 1,
             min_space_to_continue_recording_mb: 1,
+            delete_old_recordings_below_mb: 0,
             gps_mode: GpsMode::Disabled,
             gps_fixed_latitude: None,
             gps_fixed_longitude: None,

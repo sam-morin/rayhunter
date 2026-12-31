@@ -63,6 +63,7 @@ export interface Config {
     analyzers: AnalyzerConfig;
     min_space_to_start_recording_mb: number;
     min_space_to_continue_recording_mb: number;
+    delete_old_recordings_below_mb: number;
     wifi_ssid: string | null;
     wifi_password: string | null;
     wifi_security: 'wpa_psk' | 'sae' | null;
