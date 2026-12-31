@@ -21,10 +21,14 @@ use wifi_station::WifiStatus;
 use crate::battery::{BatteryState, LOW_BATTERY_LEVEL};
 use crate::display::DisplayState;
 use crate::display::collection::SeenTower;
+use crate::display::journal::{Dropout, Today};
+use crate::display::places::Place;
 use crate::display::settings::{ScreenSettings, Theme};
 
 mod extra;
-pub use extra::{SETTINGS_ROWS, render_new_tower, render_settings};
+pub use extra::{
+    SETTINGS_ROWS, render_marked, render_new_tower, render_settings, render_unusual_tower,
+};
 
 pub const SIZE: u32 = 128;
 const W: i32 = SIZE as i32;
@@ -56,6 +60,8 @@ pub enum Page {
     Radar,
     Hunt,
     Collection,
+    Today,
+    Dropouts,
     Warnings,
     Network,
     Qr,
@@ -63,13 +69,15 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 10] = [
+    pub const ALL: [Page; 12] = [
         Page::Home,
         Page::Tower,
         Page::Signal,
         Page::Radar,
         Page::Hunt,
         Page::Collection,
+        Page::Today,
+        Page::Dropouts,
         Page::Warnings,
         Page::Network,
         Page::Qr,
@@ -139,6 +147,13 @@ pub struct ScreenData {
     /// Of the web page
     pub port: u16,
     pub settings: ScreenSettings,
+    pub today: Today,
+    /// Latest first
+    pub dropouts: Vec<Dropout>,
+    /// Whether the latest dropout is still going on
+    pub is_dropped: bool,
+    /// Where the device is, if its Wi-Fi network tells
+    pub place: Option<Place>,
     /// Newest first
     pub warnings: Vec<Warning>,
     /// How many there were, including those not listed above
@@ -405,7 +420,7 @@ impl Canvas {
     fn dots(&mut self, page: Page) {
         for (i, p) in Page::ALL.into_iter().enumerate() {
             let color = if p == page { TEXT } else { GRID };
-            let at = Point::new(W / 2 - 38 + i as i32 * 8, W - 5);
+            let at = Point::new(W / 2 - 46 + i as i32 * 8, W - 5);
             let Ok(()) = Circle::new(at, 4)
                 .into_styled(PrimitiveStyle::with_fill(color))
                 .draw(self);
@@ -514,6 +529,8 @@ pub fn render(page: Page, data: &ScreenData, frame: u32) -> Canvas {
         Page::Radar => extra::radar(&mut canvas, data, frame),
         Page::Hunt => extra::hunt(&mut canvas, data, frame),
         Page::Collection => extra::collection(&mut canvas, data),
+        Page::Today => extra::today(&mut canvas, data),
+        Page::Dropouts => extra::dropouts(&mut canvas, data),
         Page::Warnings => warnings(&mut canvas, data),
         Page::Network => extra::network(&mut canvas, data),
         Page::Qr => {
@@ -814,6 +831,28 @@ mod tests {
             },
             port: 8080,
             settings: ScreenSettings::default(),
+            today: Today {
+                day: "2026-12-30".to_string(),
+                recorded_ms: 11_520_000,
+                towers: vec![("311480".to_string(), 1); 9],
+                new_towers: 2,
+                warnings: 0,
+                dropouts: 3,
+                marks: 1,
+            },
+            dropouts: [
+                ("12-30 18:42", 45),
+                ("12-30 17:05", 312),
+                ("12-29 09:13", 61),
+            ]
+            .map(|(at, secs)| Dropout {
+                at: at.to_string(),
+                secs,
+                last: Some(("311480".to_string(), 123456, -121.0)),
+            })
+            .to_vec(),
+            is_dropped: false,
+            place: None,
             warnings: vec![],
             warning_count: 0,
             colorblind_mode: false,
@@ -859,6 +898,8 @@ mod tests {
             collected: 0,
             latest_towers: vec![],
             wifi: WifiStatus::default(),
+            today: Today::default(),
+            dropouts: vec![],
             ..sample()
         }
     }
@@ -918,6 +959,10 @@ mod tests {
         save("warnings", render(Page::Warnings, &alarmed(), 0));
         save("hint", render_menu_hint());
         save("collection", render(Page::Collection, &sample(), 0));
+        save("today", render(Page::Today, &sample(), 0));
+        save("dropouts", render(Page::Dropouts, &sample(), 0));
+        save("unusual", render_unusual_tower(&sample(), 0));
+        save("marked", render_marked(&sample()));
         save("network", render(Page::Network, &sample(), 0));
         save("qr", render(Page::Qr, &sample(), 0));
         save("settings", render_settings(&sample(), Some(0)));

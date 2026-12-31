@@ -210,7 +210,10 @@ impl DiagTask {
         };
 
         if let Some(live) = &self.live {
-            live.lock().recording_started(Instant::now());
+            let name = qmdl_store
+                .get_current_entry()
+                .map(|(_, entry)| entry.name.clone());
+            live.lock().recording_started(name, Instant::now());
         }
         if let Err(e) = self
             .ui_update_sender

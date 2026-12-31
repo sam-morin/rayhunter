@@ -4,8 +4,9 @@ use qrcodegen::{QrCode, QrCodeEcc};
 use wifi_station::WifiState;
 
 use super::*;
+use crate::display::places::LEARN_FOR;
 
-pub const SETTINGS_ROWS: usize = 6;
+pub const SETTINGS_ROWS: usize = 8;
 
 pub(super) fn radar(canvas: &mut Canvas, data: &ScreenData, frame: u32) {
     const CENTER: (i32, i32) = (64, 69);
@@ -159,6 +160,61 @@ pub(super) fn collection(canvas: &mut Canvas, data: &ScreenData) {
     }
 }
 
+pub(super) fn today(canvas: &mut Canvas, data: &ScreenData) {
+    canvas.header("TODAY", data.good(), data);
+    let today = &data.today;
+    let rows = [
+        (
+            "recorded",
+            duration_text(Duration::from_millis(today.recorded_ms)),
+        ),
+        ("towers", today.towers.len().to_string()),
+        ("new towers", today.new_towers.to_string()),
+        ("warnings", today.warnings.to_string()),
+        ("dropouts", today.dropouts.to_string()),
+        ("bookmarks", today.marks.to_string()),
+    ];
+    for (i, (label, value)) in rows.iter().enumerate() {
+        let y = 20 + i as i32 * 14;
+        let is_bad = *label == "warnings" && today.warnings > 0;
+        canvas.text(label, 5, y, &FONT_6X10, DIM);
+        let color = if is_bad { ORANGE } else { TEXT };
+        canvas.text_right(value, W - 5, y, &FONT_6X10, color);
+        canvas.rect(5, y + 11, W - 10, 1, PANEL);
+    }
+    canvas.text_center("hold Menu to bookmark", 108, &FONT_5X8, YELLOW);
+}
+
+pub(super) fn dropouts(canvas: &mut Canvas, data: &ScreenData) {
+    let color = if data.is_dropped { RED } else { BLUE };
+    canvas.header("DROPOUTS", color, data);
+    if data.dropouts.is_empty() {
+        canvas.text_center("None yet", 48, &FONT_7X13_BOLD, data.good());
+        canvas.text_center("signal never went", 66, &FONT_6X10, DIM);
+        canvas.text_center("silent for 30 sec", 77, &FONT_6X10, DIM);
+        return;
+    }
+    for (i, dropout) in data.dropouts.iter().take(4).enumerate() {
+        let y = 19 + i as i32 * 25;
+        let is_now = i == 0 && data.is_dropped;
+        canvas.rect(3, y, W - 6, 23, PANEL);
+        canvas.rect(3, y, 3, 23, if is_now { RED } else { GRID });
+        let at = if is_now { "NO SIGNAL" } else { &dropout.at };
+        canvas.text(at, 9, y + 2, &FONT_5X8, if is_now { RED } else { DIM });
+        let length = match dropout.secs {
+            secs @ 0..120 => format!("{secs}s"),
+            secs => duration_text(Duration::from_secs(secs)),
+        };
+        canvas.text_right(&length, W - 6, y + 2, &FONT_6X10, TEXT);
+        let last = dropout.last.as_ref().map(|(plmn, site, rsrp)| {
+            let name = carrier(plmn).unwrap_or(plmn);
+            format!("{name} {site} {rsrp:.0}")
+        });
+        let last = last.unwrap_or_else(|| "tower unknown".to_string());
+        canvas.text(&last, 9, y + 13, &FONT_5X8, TEXT);
+    }
+}
+
 pub(super) fn network(canvas: &mut Canvas, data: &ScreenData) {
     canvas.header("NETWORK", BLUE, data);
     let (state, color) = match data.wifi.state {
@@ -185,6 +241,18 @@ pub(super) fn network(canvas: &mut Canvas, data: &ScreenData) {
     }
     if data.wifi.ip.is_none() {
         canvas.text("on the Orbic's hotspot", 5, 98, &FONT_5X8, DIM);
+    }
+    if let Some(place) = &data.place {
+        let hour = 60 * 60 * 1000;
+        let text = if place.is_moving() {
+            "this network moves".to_string()
+        } else if place.is_learned() {
+            format!("{} normal towers here", place.towers.len())
+        } else {
+            let total = LEARN_FOR.as_millis() as u64 / hour;
+            format!("learning: {} of {total} h", place.watched_ms / hour)
+        };
+        canvas.text(&text, 5, 108, &FONT_5X8, YELLOW);
     }
 }
 
@@ -227,14 +295,16 @@ pub fn render_settings(data: &ScreenData, chosen: Option<usize>) -> Canvas {
         ("auto flip", on_off(settings.auto_flip)),
         ("theme", settings.theme.name()),
         ("new towers", on_off(settings.new_tower_popup)),
+        ("odd towers", on_off(settings.unusual_tower_alert)),
+        ("night mode", settings.night_mode.name()),
         ("Orbic menu", ">"),
         ("done", ""),
     ];
     for (i, (label, value)) in rows.into_iter().enumerate() {
-        let y = 19 + i as i32 * 14;
+        let y = 18 + i as i32 * 11;
         let is_chosen = chosen == Some(i);
         if is_chosen {
-            canvas.rect(2, y, W - 4, 13, BLUE);
+            canvas.rect(2, y, W - 4, 11, BLUE);
         }
         // dark on bright, which is readable in each theme
         let (label_color, value_color) = if is_chosen {
@@ -242,8 +312,8 @@ pub fn render_settings(data: &ScreenData, chosen: Option<usize>) -> Canvas {
         } else {
             (DIM, TEXT)
         };
-        canvas.text(label, 6, y + 1, &FONT_6X10, label_color);
-        canvas.text_right(value, W - 6, y + 1, &FONT_6X10, value_color);
+        canvas.text(label, 6, y, &FONT_6X10, label_color);
+        canvas.text_right(value, W - 6, y, &FONT_6X10, value_color);
     }
     let hint = match chosen {
         None => "hold Menu to change",
@@ -277,6 +347,37 @@ pub fn render_new_tower(data: &ScreenData, frame: u32) -> Canvas {
     }
     let count = format!("#{} in your collection", data.collected);
     canvas.text_center(&count, 84, &FONT_5X8, YELLOW);
+    canvas.themed(data.settings.theme)
+}
+
+/// Tells that a tower isn't normal for this place, which is often harmless.
+pub fn render_unusual_tower(data: &ScreenData, frame: u32) -> Canvas {
+    let mut canvas = Canvas::new(rgb(0x33290a));
+    let border = if frame % 8 < 4 { YELLOW } else { PANEL };
+    canvas.rect(0, 0, W, 3, border);
+    canvas.rect(0, W - 3, W, 3, border);
+    canvas.text_center("UNUSUAL", 10, &FONT_10X20, YELLOW);
+    canvas.text_center("TOWER HERE", 30, &FONT_7X13_BOLD, YELLOW);
+    if let Some(tower) = &data.tower {
+        let name = carrier(&tower.plmn).unwrap_or(&tower.plmn);
+        canvas.text_center(name, 50, &FONT_7X13_BOLD, TEXT);
+        let site = format!("site {}", tower.cell >> 8);
+        canvas.text_center(&site, 64, &FONT_6X10, TEXT);
+    }
+    canvas.text_center("Never seen at this place.", 82, &FONT_5X8, TEXT);
+    canvas.text_center("Often harmless.", 92, &FONT_5X8, TEXT);
+    canvas.text_center("press Menu to close", 110, &FONT_5X8, DIM);
+    canvas
+}
+
+pub fn render_marked(data: &ScreenData) -> Canvas {
+    let mut canvas = Canvas::new(BACKGROUND);
+    canvas.text_center("Bookmarked", 36, &FONT_10X20, YELLOW);
+    let text = match data.recording_for {
+        Some(_) => "in this recording",
+        None => "but not recording",
+    };
+    canvas.text_center(text, 64, &FONT_6X10, TEXT);
     canvas.themed(data.settings.theme)
 }
 

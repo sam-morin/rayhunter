@@ -113,11 +113,11 @@ impl Collection {
     }
 }
 
-pub async fn save(unsaved: Option<(PathBuf, Vec<u8>)>) {
-    if let Some((path, json)) = unsaved
-        && let Err(e) = write_file(&path, json).await
-    {
-        warn!("couldn't save the tower collection: {e}");
+pub async fn save(unsaved: impl IntoIterator<Item = (PathBuf, Vec<u8>)>) {
+    for (path, json) in unsaved {
+        if let Err(e) = write_file(&path, json).await {
+            warn!("couldn't save {path:?}: {e}");
+        }
     }
 }
 

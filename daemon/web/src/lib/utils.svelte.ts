@@ -81,6 +81,12 @@ export interface ScreenSettings {
     auto_flip: boolean;
     theme: 'ocean' | 'game_boy' | 'matrix' | 'amber';
     new_tower_popup: boolean;
+    unusual_tower_alert: boolean;
+    night_mode: 'off' | 'from22' | 'from23' | 'from_midnight';
+}
+
+export async function add_mark(): Promise<void> {
+    await req('POST', '/api/marks');
 }
 
 export async function get_screen_settings(): Promise<ScreenSettings> {

@@ -50,6 +50,8 @@ use utoipa::OpenApi;
         analysis::start_analysis,
         server::get_config,
         server::set_config,
+        server::get_marks,
+        server::add_mark,
         server::get_screen_settings,
         server::set_screen_settings,
         server::get_analyzers,

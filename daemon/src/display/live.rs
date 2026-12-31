@@ -1,6 +1,7 @@
 //! What the pages show, collected while recording.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,9 @@ use wifi_station::WifiStatus;
 
 use crate::display::DisplayState;
 use crate::display::collection::Collection;
+use crate::display::journal::{Journal, Mark};
 use crate::display::pages::{GRAPH_SPAN, Neighbor, ScreenData, Tower, Warning};
+use crate::display::places::Places;
 use crate::display::settings::ScreenSettings;
 
 /// Time between points of the signal graph
@@ -36,6 +39,14 @@ pub struct LiveData {
     pub collection: Collection,
     /// Set once for each new one
     pub found_new_tower: bool,
+    pub found_unusual_tower: bool,
+    pub journal: Journal,
+    pub places: Places,
+    /// Name of the Wi-Fi network that the device is connected to
+    pub ssid: Option<String>,
+    recording: Option<String>,
+    /// The recording's own clock
+    last_ts_ms: Option<(Instant, i64)>,
 }
 
 /// The part of what's on the screen that doesn't come from the recording
@@ -52,9 +63,11 @@ pub struct Surroundings {
 pub struct SharedLiveData(Arc<Mutex<LiveData>>);
 
 impl SharedLiveData {
-    pub fn new(collection: Collection) -> Self {
+    pub fn new(collection: Collection, journal: Journal, places: Places) -> Self {
         let live = LiveData {
             collection,
+            journal,
+            places,
             ..Default::default()
         };
         SharedLiveData(Arc::new(Mutex::new(live)))
@@ -67,17 +80,59 @@ impl SharedLiveData {
 }
 
 impl LiveData {
-    pub fn recording_started(&mut self, now: Instant) {
+    pub fn recording_started(&mut self, name: Option<String>, now: Instant) {
         self.recording_since = Some(now);
+        self.recording = name;
+        self.last_ts_ms = None;
+        self.journal.recording_started();
         self.warnings.clear();
         self.warning_count = 0;
     }
 
     pub fn recording_stopped(&mut self) {
         self.recording_since = None;
+        self.recording = None;
+        self.last_ts_ms = None;
+    }
+
+    /// Call this regularly.
+    pub fn tick(&mut self, now: Instant) {
+        let wall = rayhunter::clock::get_adjusted_now();
+        self.journal.tick(self.recording_since.is_some(), now, wall);
+    }
+
+    /// Bookmarks this moment.
+    pub fn mark(&mut self, now: Instant) -> Mark {
+        let ts_ms = match self.last_ts_ms {
+            Some((at, ts_ms)) => ts_ms + now.duration_since(at).as_millis() as i64,
+            None => rayhunter::clock::get_adjusted_now().timestamp_millis(),
+        };
+        let tower = self.serving.and_then(|key| self.towers.get(&key));
+        let mark = Mark {
+            recording: self.recording.clone(),
+            ts_ms,
+            plmn: tower.map(|tower| tower.plmn.clone()),
+            cell: tower.map(|tower| tower.cell),
+            rsrp: self.signal.last().map(|(_, rsrp)| *rsrp),
+        };
+        self.journal.mark(mark.clone());
+        mark
+    }
+
+    /// Files to write, if anything changed
+    pub fn unsaved(&mut self) -> Vec<(PathBuf, Vec<u8>)> {
+        [
+            self.collection.unsaved(),
+            self.journal.unsaved(),
+            self.places.unsaved(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     pub fn add_measurement(&mut self, measurement: Measurement, now: Instant) {
+        self.last_ts_ms = Some((now, measurement.ts_ms));
         match measurement.reading {
             Reading::Cell {
                 plmn,
@@ -104,7 +159,16 @@ impl LiveData {
                     let (plmn, site) = (&tower.plmn, tower.cell >> 8);
                     if self.collection.using(plmn, site, &day.to_string(), now) {
                         self.found_new_tower = true;
+                        self.journal.new_tower();
                     }
+                    if let Some(ssid) = &self.ssid
+                        && self.places.using(ssid, plmn, site, now)
+                    {
+                        self.found_unusual_tower = true;
+                    }
+                    self.journal.signal(Some((plmn, site)), signal.rsrp, now);
+                } else {
+                    self.journal.signal(None, signal.rsrp, now);
                 }
                 self.signal
                     .retain(|(at, _)| now.duration_since(*at) <= GRAPH_SPAN);
@@ -133,6 +197,7 @@ impl LiveData {
 
     pub fn add_warning(&mut self, event: Event, time: String) {
         self.warning_count += 1;
+        self.journal.warning();
         // the same thing often happens many times in a row
         if let Some(last) = self.warnings.first_mut()
             && last.message == event.message
@@ -191,6 +256,14 @@ impl LiveData {
             wifi: surroundings.wifi,
             port: surroundings.port,
             settings: surroundings.settings,
+            today: self.journal.today().clone(),
+            dropouts: self.journal.latest_dropouts(4),
+            is_dropped: self.journal.is_dropped(),
+            place: self
+                .ssid
+                .as_ref()
+                .and_then(|ssid| self.places.get(ssid))
+                .cloned(),
             warnings: self.warnings.clone(),
             warning_count: self.warning_count,
             colorblind_mode: surroundings.colorblind_mode,
@@ -293,10 +366,25 @@ mod tests {
     }
 
     #[test]
+    fn test_mark_uses_the_recordings_clock() {
+        let start = Instant::now();
+        let mut live = LiveData::default();
+        live.recording_started(Some("123".to_string()), start);
+        let mut reading = measurement(Reading::Serving(signal(1, -90.0)));
+        reading.ts_ms = 5_000;
+        live.add_measurement(reading, start);
+        let mark = live.mark(start + Duration::from_millis(700));
+        assert_eq!((mark.ts_ms, mark.rsrp), (5_700, Some(-90.0)));
+        assert_eq!(mark.recording.as_deref(), Some("123"));
+        assert_eq!(live.journal.marks(), [mark]);
+        assert_eq!(snapshot(&live, start).today.marks, 1);
+    }
+
+    #[test]
     fn test_warnings() {
         let start = Instant::now();
         let mut live = LiveData::default();
-        live.recording_started(start);
+        live.recording_started(Some("1".to_string()), start);
         for (message, time) in [("a", "1"), ("b", "2"), ("b", "3")] {
             live.add_warning(event(message), time.to_string());
         }
@@ -312,7 +400,7 @@ mod tests {
 
         live.recording_stopped();
         assert_eq!(snapshot(&live, start).warning_count, 3);
-        live.recording_started(start);
+        live.recording_started(Some("1".to_string()), start);
         assert_eq!(snapshot(&live, start).warning_count, 0);
     }
 
@@ -331,7 +419,7 @@ mod tests {
 
         let start = Instant::now();
         let mut live = LiveData::default();
-        live.recording_started(start);
+        live.recording_started(Some("1".to_string()), start);
         let (mut first_ms, mut now) = (None, start);
         while let Some(message) = reader.get_next_message().await.unwrap() {
             let Ok(message) = message else { continue };

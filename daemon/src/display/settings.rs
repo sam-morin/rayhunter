@@ -84,6 +84,49 @@ impl Theme {
     }
 }
 
+/// Hours in which only a serious warning turns the screen on by itself
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
+pub enum NightMode {
+    #[default]
+    Off,
+    From22,
+    From23,
+    FromMidnight,
+}
+
+impl NightMode {
+    const UNTIL: u32 = 7;
+
+    pub fn is_night(self, hour: u32) -> bool {
+        match self {
+            NightMode::Off => false,
+            NightMode::From22 => !(Self::UNTIL..22).contains(&hour),
+            NightMode::From23 => !(Self::UNTIL..23).contains(&hour),
+            NightMode::FromMidnight => hour < Self::UNTIL,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            NightMode::Off => "off",
+            NightMode::From22 => "22-7",
+            NightMode::From23 => "23-7",
+            NightMode::FromMidnight => "0-7",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            NightMode::Off => NightMode::From22,
+            NightMode::From22 => NightMode::From23,
+            NightMode::From23 => NightMode::FromMidnight,
+            NightMode::FromMidnight => NightMode::Off,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 #[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
@@ -94,6 +137,9 @@ pub struct ScreenSettings {
     pub theme: Theme,
     /// Show a pop-up for towers that were never seen before
     pub new_tower_popup: bool,
+    /// Tell when a tower shows up that was never seen at this place
+    pub unusual_tower_alert: bool,
+    pub night_mode: NightMode,
 }
 
 impl Default for ScreenSettings {
@@ -103,6 +149,8 @@ impl Default for ScreenSettings {
             auto_flip: true,
             theme: Theme::default(),
             new_tower_popup: true,
+            unusual_tower_alert: true,
+            night_mode: NightMode::default(),
         }
     }
 }
@@ -247,6 +295,16 @@ mod tests {
         // right away, as when shutting down
         store.save(Page::Hunt).await;
         assert_eq!(settings.page_store().get(), Some(Page::Hunt));
+    }
+
+    #[test]
+    fn test_night() {
+        assert!(!NightMode::Off.is_night(3));
+        assert!(NightMode::From23.is_night(23));
+        assert!(NightMode::From23.is_night(6));
+        assert!(!NightMode::From23.is_night(7));
+        assert!(!NightMode::From23.is_night(22));
+        assert!(!NightMode::FromMidnight.is_night(23));
     }
 
     #[test]

@@ -44,7 +44,16 @@ connecting. The watchdog fixed it, but took about 2.5 minutes.
 - [x] QR code that opens the Orbic's web page
 - [ ] Choose which pages show, and in what order
 
+- [x] Today: recording time, towers, warnings, dropouts and bookmarks
+- [x] Dropouts: when the modem reported no signal for 30 seconds or more
+- [x] Night mode: only a serious warning turns the screen on
+- [x] Bookmarks: hold Menu on the Today page, or use the web page
+
 ## 3. Fun with towers
+
+- [x] "Unusual tower here", after learning a place for 24 hours. The Wi-Fi
+      network tells the place, so a phone's hotspot doesn't count (it's ignored
+      after 40 towers)
 
 - [x] Tower collection: remember every tower seen, with a count
 - [x] "New tower!" pop-up

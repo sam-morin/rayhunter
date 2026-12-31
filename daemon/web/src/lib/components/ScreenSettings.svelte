@@ -1,11 +1,17 @@
 <script lang="ts">
     import { onMount } from 'svelte';
-    import { get_screen_settings, set_screen_settings, type ScreenSettings } from '../utils.svelte';
+    import {
+        add_mark,
+        get_screen_settings,
+        set_screen_settings,
+        type ScreenSettings,
+    } from '../utils.svelte';
     import CheckboxField from './CheckboxField.svelte';
     import FormField from './FormField.svelte';
 
     let settings = $state<ScreenSettings | null>(null);
     let error = $state('');
+    let marked = $state('');
 
     async function attempt(action: () => Promise<void>) {
         try {
@@ -19,6 +25,12 @@
     const save = () =>
         attempt(async () => {
             if (settings) await set_screen_settings(settings);
+        });
+
+    const mark = () =>
+        attempt(async () => {
+            await add_mark();
+            marked = `Bookmarked at ${new Date().toLocaleTimeString()}`;
         });
 
     onMount(() =>
@@ -72,6 +84,38 @@
             bind:checked={settings.new_tower_popup}
             onchange={save}
         />
+        <CheckboxField
+            id="unusual_tower_alert"
+            label="Tell me about towers that are unusual at this place"
+            bind:checked={settings.unusual_tower_alert}
+            onchange={save}
+            help="The Wi-Fi network the device is connected to tells it where it is. It learns a place for 24 hours first."
+        />
+        <FormField
+            id="night_mode"
+            label="Night mode"
+            help="At night, only a serious warning turns the screen on by itself."
+        >
+            <select
+                id="night_mode"
+                bind:value={settings.night_mode}
+                onchange={save}
+                class="form-control w-full"
+            >
+                <option value="off">Off</option>
+                <option value="from22">22:00 to 7:00</option>
+                <option value="from23">23:00 to 7:00</option>
+                <option value="from_midnight">0:00 to 7:00</option>
+            </select>
+        </FormField>
+        <button
+            type="button"
+            class="bg-rayhunter-blue hover:bg-rayhunter-dark-blue text-white font-bold py-2 px-4 rounded-md"
+            onclick={mark}>Bookmark this moment</button
+        >
+        {#if marked}
+            <p class="text-xs text-gray-500 dark:text-gray-400">{marked}</p>
+        {/if}
     </div>
 {/if}
 {#if error}

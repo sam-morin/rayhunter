@@ -31,6 +31,8 @@ use crate::analysis::{AnalysisCtrlMessage, AnalysisStatus};
 use crate::config::{Config, GpsMode};
 use crate::diag::DiagDeviceCtrlMessage;
 use crate::display::DisplayState;
+use crate::display::journal::Mark;
+use crate::display::live::SharedLiveData;
 use crate::display::settings::{ScreenSettings, SettingsStore};
 use crate::gps::GpsData;
 use crate::notifications::DEFAULT_NOTIFICATION_TIMEOUT;
@@ -49,6 +51,8 @@ pub struct ServerState {
     pub ui_update_sender: Option<Sender<DisplayState>>,
     pub wifi_status: Arc<RwLock<wifi_station::WifiStatus>>,
     pub screen_settings: SettingsStore,
+    /// Only if the device's screen shows pages
+    pub live_data: Option<SharedLiveData>,
     pub wifi_scan_lock: tokio::sync::Mutex<()>,
     pub gps_state: Arc<RwLock<Option<GpsData>>>,
     pub update_status_lock: Arc<RwLock<UpdateStatus>>,
@@ -522,6 +526,42 @@ pub async fn scan_wifi(
 
 #[cfg_attr(feature = "apidocs", utoipa::path(
     get,
+    path = "/api/marks",
+    tag = "Recordings",
+    responses(
+        (status = StatusCode::OK, description = "Success", body = [Mark])
+    ),
+    summary = "Get bookmarks",
+    description = "List the moments that were bookmarked on the device or its web page, oldest first."
+))]
+pub async fn get_marks(State(state): State<Arc<ServerState>>) -> Json<Vec<Mark>> {
+    let live = state.live_data.as_ref();
+    Json(live.map_or_else(Vec::new, |live| live.lock().journal.marks().to_vec()))
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    post,
+    path = "/api/marks",
+    tag = "Recordings",
+    responses(
+        (status = StatusCode::OK, description = "Success", body = Mark),
+        (status = StatusCode::SERVICE_UNAVAILABLE, description = "The device's screen doesn't show pages")
+    ),
+    summary = "Bookmark this moment",
+    description = "Remember this moment, and which recording and tower it belongs to."
+))]
+pub async fn add_mark(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<Mark>, (StatusCode, String)> {
+    let live = state.live_data.as_ref().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "bookmarks need the UI level \"Pages\"".to_string(),
+    ))?;
+    Ok(Json(live.lock().mark(std::time::Instant::now())))
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    get,
     path = "/api/screen-settings",
     tag = "Configuration",
     responses(
@@ -674,6 +714,7 @@ mod tests {
             ui_update_sender: None,
             wifi_status: Arc::new(RwLock::new(wifi_station::WifiStatus::default())),
             screen_settings: SettingsStore::load("/tmp/test_screen.json".into()),
+            live_data: None,
             wifi_scan_lock: tokio::sync::Mutex::new(()),
             gps_state: Arc::new(RwLock::new(None)),
             update_status_lock: Arc::new(RwLock::new(UpdateStatus::default())),

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::Timelike;
 use log::{info, warn};
 use rayhunter::analysis::analyzer::EventType;
 use tokio::sync::RwLock;
@@ -11,7 +12,7 @@ use tokio::sync::mpsc::Receiver;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use wifi_station::WifiStatus;
+use wifi_station::{WifiState, WifiStatus};
 
 use crate::battery::get_battery_status;
 use crate::config::Config;
@@ -21,10 +22,10 @@ use crate::display::collection;
 use crate::display::generic_framebuffer::GenericFramebuffer;
 use crate::display::live::{SharedLiveData, Surroundings};
 use crate::display::pages::{
-    Page, SETTINGS_ROWS, Warning, render, render_alert, render_menu_hint, render_new_tower,
-    render_settings,
+    Page, SETTINGS_ROWS, Warning, render, render_alert, render_marked, render_menu_hint,
+    render_new_tower, render_settings, render_unusual_tower,
 };
-use crate::display::settings::{ScreenSettings, SettingsStore};
+use crate::display::settings::{ScreenSettings, SettingsStore, StayOn};
 
 /// How long each page shows if nobody presses anything
 const ROTATE_EVERY: Duration = Duration::from_secs(10);
@@ -43,6 +44,7 @@ const ALERT_FOR: Duration = Duration::from_secs(120);
 const NEW_TOWER_FOR: Duration = Duration::from_secs(6);
 /// How long settings can be changed after the last press
 const SETTINGS_FOR: Duration = Duration::from_secs(20);
+const MARKED_FOR: Duration = Duration::from_secs(3);
 const POWER_HELD: Duration = Duration::from_secs(1);
 const SAME_POWER_PRESS: Duration = Duration::from_millis(200);
 const SAVE_EVERY: Duration = Duration::from_secs(60);
@@ -57,6 +59,9 @@ enum View {
     /// Changing settings, with the number of the chosen row
     Settings(usize),
     NewTower,
+    /// A tower that isn't normal at this place, until it's dismissed
+    UnusualTower,
+    Marked,
     /// Tells how to use the device's own menu, which shows once it's used
     MenuHint,
     /// Leaves the screen to the device's own software
@@ -79,6 +84,11 @@ struct Player {
     /// A new tower is shown once the screen is on
     new_tower: bool,
     new_tower_until: Option<Instant>,
+    unusual_tower: bool,
+    /// Whether to bookmark this moment
+    wants_mark: bool,
+    marked_until: Option<Instant>,
+    is_night: bool,
     is_plugged_in: bool,
     /// Whether we can turn the screen on and off
     controls_screen: bool,
@@ -103,6 +113,10 @@ impl Player {
             chosen_setting: None,
             new_tower: false,
             new_tower_until: None,
+            unusual_tower: false,
+            wants_mark: false,
+            marked_until: None,
+            is_night: false,
             is_plugged_in: false,
             controls_screen: true,
             is_on: true,
@@ -125,6 +139,15 @@ impl Player {
         self.is_on = true;
         self.turned_off_by_user = false;
         self.last_used = now;
+    }
+
+    fn unusual_tower_found(&mut self, now: Instant) {
+        self.unusual_tower = true;
+        // it says more than that the tower is new
+        self.new_tower = false;
+        if !self.is_night {
+            self.wake(now);
+        }
     }
 
     fn step_aside(&mut self, now: Instant, hint: bool) {
@@ -175,7 +198,10 @@ impl Player {
             (Key::Menu { can_grab: false }, true) => self.step_aside(now, false),
             (Key::Menu { can_grab: false }, false) => {}
             (Key::Menu { can_grab: true }, true) => {
-                if can_use_screen && self.new_tower_until.take().is_none() {
+                let closes_popup = can_use_screen
+                    && (std::mem::take(&mut self.unusual_tower)
+                        || self.new_tower_until.take().is_some());
+                if can_use_screen && !closes_popup {
                     self.menu_down_at = Some(now);
                 }
                 self.wake(now);
@@ -203,10 +229,13 @@ impl Player {
     fn menu_held(&mut self, now: Instant) {
         self.last_used = now;
         let Some(row) = self.chosen_setting else {
-            if self.page == Page::Settings {
-                self.chosen_setting = Some(0);
-            } else {
-                self.step_aside(now, true);
+            match self.page {
+                Page::Settings => self.chosen_setting = Some(0),
+                Page::Today => {
+                    self.wants_mark = true;
+                    self.marked_until = Some(now + MARKED_FOR);
+                }
+                _ => self.step_aside(now, true),
             }
             return;
         };
@@ -216,7 +245,9 @@ impl Player {
             1 => settings.auto_flip = !settings.auto_flip,
             2 => settings.theme = settings.theme.next(),
             3 => settings.new_tower_popup = !settings.new_tower_popup,
-            4 => return self.step_aside(now, true),
+            4 => settings.unusual_tower_alert = !settings.unusual_tower_alert,
+            5 => settings.night_mode = settings.night_mode.next(),
+            6 => return self.step_aside(now, true),
             _ => {
                 self.chosen_setting = None;
                 self.next_page_at = now + ROTATE_EVERY;
@@ -231,6 +262,10 @@ impl Player {
             return;
         }
         let mut timeout = self.settings.stay_on.timeout(self.is_plugged_in);
+        if self.is_night {
+            let night = StayOn::HalfMinute.timeout(false);
+            timeout = timeout.min(night).or(night);
+        }
         if self.alert.is_some() {
             timeout = timeout.map(|timeout| timeout.max(ALERT_FOR));
         }
@@ -275,6 +310,15 @@ impl Player {
             self.chosen_setting = None;
             self.next_page_at = now + ROTATE_EVERY;
         }
+        if let Some(until) = self.marked_until {
+            if now < until {
+                return View::Marked;
+            }
+            self.marked_until = None;
+        }
+        if self.unusual_tower {
+            return View::UnusualTower;
+        }
         if self.new_tower && self.is_on {
             self.new_tower = false;
             self.new_tower_until = Some(now + NEW_TOWER_FOR);
@@ -285,7 +329,7 @@ impl Player {
             }
             self.new_tower_until = None;
         }
-        if now >= self.next_page_at {
+        if now >= self.next_page_at && self.menu_down_at.is_none() {
             if self.settings.auto_flip {
                 self.page = self.page.next_automatic();
             }
@@ -440,11 +484,32 @@ pub fn run_pages(
                 battery_read_at = Some(now);
             }
             player.settings = settings.get();
-            if std::mem::take(&mut live.lock().found_new_tower) && player.settings.new_tower_popup {
-                player.new_tower = true;
+            around.wifi = wifi.read().await.clone();
+            let hour = rayhunter::clock::get_adjusted_now().hour();
+            player.is_night = player.settings.night_mode.is_night(hour);
+            {
+                let mut live = live.lock();
+                live.ssid = match around.wifi.state {
+                    WifiState::Connected => around.wifi.ssid.clone(),
+                    _ => None,
+                };
+                live.tick(now);
+                if std::mem::take(&mut live.found_new_tower) && player.settings.new_tower_popup {
+                    player.new_tower = true;
+                }
+                if std::mem::take(&mut live.found_unusual_tower)
+                    && player.settings.unusual_tower_alert
+                {
+                    info!("found a tower that's unusual here");
+                    player.unusual_tower_found(now);
+                }
             }
 
             let view = player.view(now);
+            if std::mem::take(&mut player.wants_mark) {
+                let mark = live.lock().mark(now);
+                info!("bookmarked {mark:?}");
+            }
             if std::mem::take(&mut player.settings_changed)
                 && let Err(e) = settings.set(player.settings).await
             {
@@ -466,12 +531,13 @@ pub fn run_pages(
 
             if view != View::Aside && is_on != Some(false) {
                 around.settings = player.settings;
-                around.wifi = wifi.read().await.clone();
                 let data = live.lock().snapshot(state, around.clone(), now);
                 let canvas = match view {
                     View::Page(page) => render(page, &data, frame),
                     View::Settings(row) => render_settings(&data, Some(row)),
                     View::NewTower => render_new_tower(&data, frame),
+                    View::UnusualTower => render_unusual_tower(&data, frame),
+                    View::Marked => render_marked(&data),
                     View::MenuHint => render_menu_hint(),
                     View::Alert(event_type) => {
                         let warning = data
@@ -495,14 +561,14 @@ pub fn run_pages(
                 page_store.showing(player.page, now).await;
             }
             if saved_at.elapsed() >= SAVE_EVERY {
-                let unsaved = live.lock().collection.unsaved();
+                let unsaved = live.lock().unsaved();
                 collection::save(unsaved).await;
                 saved_at = Instant::now();
             }
 
             let is_moving = match view {
                 View::Page(page) => page.is_animated(),
-                View::Alert(_) | View::NewTower => true,
+                View::Alert(_) | View::NewTower | View::UnusualTower => true,
                 _ => false,
             };
             // the device's own software may change the screen after a press
@@ -539,7 +605,7 @@ pub fn run_pages(
         if !player.settings.auto_flip {
             page_store.save(player.page).await;
         }
-        let unsaved = live.lock().collection.unsaved();
+        let unsaved = live.lock().unsaved();
         collection::save(unsaved).await;
     });
 }
@@ -547,7 +613,7 @@ pub fn run_pages(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::display::settings::StayOn;
+    use crate::display::settings::NightMode;
 
     const MENU: Key = Key::Menu { can_grab: true };
     const SHARED_MENU: Key = Key::Menu { can_grab: false };
@@ -736,16 +802,69 @@ mod tests {
         for _ in 0..4 {
             test.press(MENU, 100);
         }
+        test.press(MENU, 800);
+        assert_eq!(test.player.settings.night_mode, NightMode::From22);
+        for _ in 0..2 {
+            test.press(MENU, 100);
+        }
         assert_eq!(test.press(MENU, 800), View::Page(Page::Settings));
 
         test.press(MENU, 800);
         assert_eq!(test.wait(19_000), View::Settings(0));
         assert_eq!(test.wait(2_000), View::Page(Page::Settings));
         test.press(MENU, 800);
-        for _ in 0..4 {
+        for _ in 0..6 {
             test.press(MENU, 100);
         }
         assert_eq!(test.press(MENU, 800), View::MenuHint);
+    }
+
+    #[test]
+    fn test_night_mode() {
+        let mut test = Test::new();
+        test.player.settings.stay_on = StayOn::Always;
+        test.player.is_night = true;
+        test.wait(40_000);
+        assert_eq!(test.player.wants_screen_on(), Some(false));
+        test.player.unusual_tower_found(test.now);
+        test.wait(1);
+        assert_eq!(test.player.wants_screen_on(), Some(false));
+        // a press still works, and shows what was missed
+        assert_eq!(test.press(MENU, 100), View::UnusualTower);
+        assert_eq!(test.player.wants_screen_on(), Some(true));
+        test.wait(40_000);
+        assert_eq!(test.player.wants_screen_on(), Some(false));
+        test.warn(EventType::High);
+        assert_eq!(test.player.wants_screen_on(), Some(true));
+        test.press(MENU, 100);
+        test.wait(200_000);
+        // back on in the morning
+        test.player.is_night = false;
+        test.wait(1);
+        assert_eq!(test.player.wants_screen_on(), Some(true));
+    }
+
+    #[test]
+    fn test_unusual_tower_wakes_the_screen_and_stays() {
+        let mut test = Test::new();
+        test.wait(40_000);
+        assert_eq!(test.player.wants_screen_on(), Some(false));
+        test.player.unusual_tower_found(test.now);
+        assert_eq!(test.wait(20_000), View::UnusualTower);
+        assert_eq!(test.player.wants_screen_on(), Some(true));
+        assert!(matches!(test.press(MENU, 100), View::Page(_)));
+    }
+
+    #[test]
+    fn test_holding_menu_on_today_bookmarks() {
+        let mut test = Test::new();
+        test.player.page = Page::Today;
+        // the page doesn't change under the finger
+        test.wait(9_900);
+        assert_eq!(test.press(MENU, 800), View::Marked);
+        assert!(std::mem::take(&mut test.player.wants_mark));
+        test.wait(1_000);
+        assert!(!test.player.wants_mark);
     }
 
     #[test]

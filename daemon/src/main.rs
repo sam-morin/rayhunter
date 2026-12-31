@@ -25,7 +25,9 @@ use crate::battery::run_battery_notification_worker;
 use crate::config::{GpsMode, UiLevel, parse_args, parse_config};
 use crate::diag::run_diag_read_thread;
 use crate::display::collection::Collection;
+use crate::display::journal::Journal;
 use crate::display::live::SharedLiveData;
+use crate::display::places::Places;
 use crate::display::player::PageSources;
 use crate::display::settings::SettingsStore;
 use crate::error::RayhunterError;
@@ -35,9 +37,9 @@ use crate::notifications::{NotificationService, run_notification_worker};
 use crate::pcap::get_pcap;
 use crate::qmdl_store::RecordingStore;
 use crate::server::{
-    ServerState, debug_set_display_state, get_analyzers, get_config, get_qmdl, get_screen_settings,
-    get_time, get_wifi_status, get_zip, scan_wifi, serve_static, set_config, set_screen_settings,
-    set_time_offset, test_notification,
+    ServerState, add_mark, debug_set_display_state, get_analyzers, get_config, get_marks, get_qmdl,
+    get_screen_settings, get_time, get_wifi_status, get_zip, scan_wifi, serve_static, set_config,
+    set_screen_settings, set_time_offset, test_notification,
 };
 use crate::stats::{get_qmdl_manifest, get_system_stats, get_update_status};
 use crate::update::{UpdateStatus, run_update_check_worker};
@@ -90,6 +92,8 @@ fn get_router() -> AppRouter {
         .route("/api/config", post(set_config))
         .route("/api/screen-settings", get(get_screen_settings))
         .route("/api/screen-settings", post(set_screen_settings))
+        .route("/api/marks", get(get_marks))
+        .route("/api/marks", post(add_mark))
         .route("/api/analyzers", get(get_analyzers))
         .route("/api/test-notification", post(test_notification))
         .route("/api/wifi-status", get(get_wifi_status))
@@ -240,13 +244,20 @@ async fn run_with_config(
     let screen_settings =
         SettingsStore::load(Path::new(&args.config_path).with_file_name("screen.json"));
 
+    let mut live_data = None;
     if !config.debug_mode {
         let live = (config.ui_level == UiLevel::Pages
             && matches!(config.device, Device::Orbic | Device::Moxee))
         .then(|| {
-            let path = Path::new(&args.config_path).with_file_name("towers.json");
-            SharedLiveData::new(Collection::load(path))
+            let file = |name| Path::new(&args.config_path).with_file_name(name);
+            SharedLiveData::new(
+                Collection::load(file("towers.json")),
+                Journal::load(file("journal.json")),
+                Places::load(file("places.json")),
+            )
         });
+
+        live_data = live.clone();
 
         info!("Starting Diag Thread");
         let gps_fixed_coords = match (config.gps_fixed_latitude, config.gps_fixed_longitude) {
@@ -392,6 +403,7 @@ async fn run_with_config(
         ui_update_sender: Some(ui_update_tx),
         wifi_status,
         screen_settings,
+        live_data,
         wifi_scan_lock: tokio::sync::Mutex::new(()),
         gps_state: Arc::new(tokio::sync::RwLock::new(initial_gps)),
         update_status_lock: update_status_lock.clone(),
