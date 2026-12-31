@@ -19,6 +19,7 @@ pub mod diag;
 pub mod gsmtap;
 pub mod hdlc;
 pub mod log_codes;
+pub mod measurements;
 pub mod pcap;
 pub mod plmn;
 pub mod qmdl;

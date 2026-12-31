@@ -247,7 +247,28 @@ pub async fn get_update_status(State(state): State<Arc<ServerState>>) -> Json<Up
     description = "Download the current device log in UTF-8 plaintext."
 ))]
 pub async fn get_log() -> Result<String, (StatusCode, String)> {
-    tokio::fs::read_to_string("/data/rayhunter/rayhunter.log")
+    read_log("/data/rayhunter/rayhunter.log").await
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    get,
+    path = "/api/log/previous",
+    tag = "Statistics",
+    responses(
+        (status = StatusCode::OK, description = "Success", content_type = "text/plain"),
+        (status = StatusCode::INTERNAL_SERVER_ERROR, description = "Could not read /data/rayhunter/rayhunter.log.old file")
+    ),
+    summary = "Display previous log",
+    description = "Download the log from before the device was last started, in UTF-8 plaintext."
+))]
+pub async fn get_previous_log() -> Result<String, (StatusCode, String)> {
+    read_log("/data/rayhunter/rayhunter.log.old").await
+}
+
+async fn read_log(path: &str) -> Result<String, (StatusCode, String)> {
+    // a sudden power loss can leave garbage in the file
+    tokio::fs::read(path)
         .await
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }

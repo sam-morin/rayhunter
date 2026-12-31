@@ -1,7 +1,7 @@
 use std::ops::DerefMut;
 use std::pin::pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -26,11 +26,13 @@ use rayhunter::analysis::analyzer::ReportMetadata;
 use rayhunter::analysis::analyzer::{AnalysisLineNormalizer, AnalyzerConfig, EventType};
 use rayhunter::diag::{DataType, Message, MessagesContainer};
 use rayhunter::diag_device::DiagDevice;
+use rayhunter::measurements;
 use rayhunter::qmdl::QmdlWriter;
 
 use crate::analysis::{AnalysisCtrlMessage, AnalysisWriter};
 use crate::config::GpsMode;
 use crate::display;
+use crate::display::live::SharedLiveData;
 use crate::notifications::{Notification, NotificationType};
 use crate::qmdl_store::{FileKind, RecordingStore, RecordingStoreError};
 use crate::server::ServerState;
@@ -72,6 +74,8 @@ pub struct DiagTask {
     bytes_since_space_check: usize,
     low_space_warned: bool,
     latest_packet_timestamp: Option<i64>,
+    /// Set if the screen shows details
+    live: Option<SharedLiveData>,
 }
 
 enum DiagState {
@@ -120,6 +124,7 @@ impl DiagTask {
         min_space_to_continue_mb: u64,
         gps_mode: GpsMode,
         gps_fixed_coords: Option<(f64, f64)>,
+        live: Option<SharedLiveData>,
     ) -> Self {
         Self {
             ui_update_sender,
@@ -136,6 +141,7 @@ impl DiagTask {
             bytes_since_space_check: 0,
             low_space_warned: false,
             latest_packet_timestamp: None,
+            live,
         }
     }
 
@@ -203,6 +209,9 @@ impl DiagTask {
             analysis_writer: Box::new(analysis_writer),
         };
 
+        if let Some(live) = &self.live {
+            live.lock().recording_started(Instant::now());
+        }
         if let Err(e) = self
             .ui_update_sender
             .send(display::DisplayState::Recording)
@@ -233,6 +242,9 @@ impl DiagTask {
         }
         if let Err(e) = qmdl_store.close_current_entry().await {
             error!("couldn't close current entry: {e}");
+        }
+        if let Some(live) = &self.live {
+            live.lock().recording_stopped();
         }
         if let Err(e) = self
             .ui_update_sender
@@ -409,27 +421,42 @@ impl DiagTask {
             }
 
             // Extract the latest packet timestamp from this container
-            if let Some(ts) = container
-                .messages()
-                .into_iter()
-                .filter_map(|r| match r {
-                    Ok(Message::Log { timestamp, .. }) => Some(timestamp.to_datetime().timestamp()),
-                    _ => None,
-                })
-                .max()
-            {
-                self.latest_packet_timestamp = Some(ts);
+            let mut latest_timestamp = None;
+            for message in container.messages().into_iter().flatten() {
+                if let Message::Log { timestamp, .. } = &message {
+                    latest_timestamp =
+                        latest_timestamp.max(Some(timestamp.to_datetime().timestamp()));
+                }
+                if let Some(live) = &self.live {
+                    for measurement in measurements::extract(message) {
+                        live.lock().add_measurement(measurement, Instant::now());
+                    }
+                }
+            }
+            if latest_timestamp.is_some() {
+                self.latest_packet_timestamp = latest_timestamp;
             }
 
             let container_bytes: usize = container.messages.iter().map(|m| m.data.len()).sum();
             self.bytes_since_space_check += container_bytes;
-            let max_type = match analysis_writer.analyze_container(container).await {
-                Ok(t) => t,
+            let warnings = match analysis_writer.analyze_container(container).await {
+                Ok(warnings) => warnings,
                 Err(e) => {
                     warn!("failed to analyze container: {e}");
-                    EventType::Informational
+                    vec![]
                 }
             };
+            let max_type = warnings
+                .iter()
+                .map(|event| event.event_type)
+                .max()
+                .unwrap_or(EventType::Informational);
+            if let Some(live) = &self.live {
+                let time = rayhunter::clock::get_adjusted_now().format("%H:%M");
+                for event in warnings {
+                    live.lock().add_warning(event, time.to_string());
+                }
+            }
 
             if max_type > EventType::Informational {
                 info!("a heuristic triggered on this run!");
@@ -475,6 +502,7 @@ pub fn run_diag_read_thread(
     min_space_to_continue_mb: u64,
     gps_mode: GpsMode,
     gps_fixed_coords: Option<(f64, f64)>,
+    live: Option<SharedLiveData>,
 ) {
     task_tracker.spawn(async move {
         info!("Using configuration for device: {0:?}", device);
@@ -494,6 +522,7 @@ pub fn run_diag_read_thread(
             min_space_to_continue_mb,
             gps_mode,
             gps_fixed_coords,
+            live,
         );
         qmdl_file_tx
             .send(DiagDeviceCtrlMessage::StartRecording { response_tx: None })

@@ -1,4 +1,3 @@
-use std::cmp;
 use std::sync::Arc;
 
 use axum::Json;
@@ -9,7 +8,7 @@ use axum::{
 use log::{error, info};
 use rayhunter::Device;
 use rayhunter::DeviceMetadata;
-use rayhunter::analysis::analyzer::{AnalyzerConfig, EventType, Harness};
+use rayhunter::analysis::analyzer::{AnalyzerConfig, Event, EventType, Harness};
 use rayhunter::diag::{DiagParsingError, Message, MessagesContainer};
 use rayhunter::qmdl::QmdlMessageReader;
 use serde::Serialize;
@@ -51,20 +50,21 @@ impl AnalysisWriter {
     }
 
     // Runs the analysis harness on the given container, serializing the results
-    // to the analysis file, returning the whether any warnings were detected
+    // to the analysis file, returning the warnings that were detected
     pub async fn analyze_container(
         &mut self,
         container: MessagesContainer,
-    ) -> Result<EventType, std::io::Error> {
-        let mut max_type = EventType::Informational;
+    ) -> Result<Vec<Event>, std::io::Error> {
+        let mut warnings = vec![];
 
         for row in self.harness.analyze_qmdl_messages(container) {
             if !row.is_empty() {
                 self.write(&row).await?;
             }
-            max_type = cmp::max(max_type, row.get_max_event_type());
+            let events = row.events.into_iter().flatten();
+            warnings.extend(events.filter(|e| e.event_type > EventType::Informational));
         }
-        Ok(max_type)
+        Ok(warnings)
     }
 
     pub async fn analyze_message(

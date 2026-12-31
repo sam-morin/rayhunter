@@ -25,6 +25,8 @@ pub enum UiLevel {
     Demo = 2,
     EffLogo = 3,
     HighVisibility = 4,
+    /// Pages with details. Only on Orbic and Moxee, others show the subtle line.
+    Pages = 5,
     TransFlag = 128,
 }
 

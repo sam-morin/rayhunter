@@ -8,6 +8,7 @@ mod error;
 mod gps;
 mod http_client;
 mod key_input;
+mod measurements;
 mod notifications;
 mod pcap;
 mod qmdl_store;
@@ -17,20 +18,26 @@ mod update;
 mod webdav;
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::battery::run_battery_notification_worker;
-use crate::config::{GpsMode, parse_args, parse_config};
+use crate::config::{GpsMode, UiLevel, parse_args, parse_config};
 use crate::diag::run_diag_read_thread;
+use crate::display::collection::Collection;
+use crate::display::live::SharedLiveData;
+use crate::display::player::PageSources;
+use crate::display::settings::SettingsStore;
 use crate::error::RayhunterError;
 use crate::gps::{get_gps, post_gps};
+use crate::measurements::get_measurements;
 use crate::notifications::{NotificationService, run_notification_worker};
 use crate::pcap::get_pcap;
 use crate::qmdl_store::RecordingStore;
 use crate::server::{
-    ServerState, debug_set_display_state, get_analyzers, get_config, get_qmdl, get_time,
-    get_wifi_status, get_zip, scan_wifi, serve_static, set_config, set_time_offset,
-    test_notification,
+    ServerState, debug_set_display_state, get_analyzers, get_config, get_qmdl, get_screen_settings,
+    get_time, get_wifi_status, get_zip, scan_wifi, serve_static, set_config, set_screen_settings,
+    set_time_offset, test_notification,
 };
 use crate::stats::{get_qmdl_manifest, get_system_stats, get_update_status};
 use crate::update::{UpdateStatus, run_update_check_worker};
@@ -50,7 +57,7 @@ use diag::{
 use log::{error, info, warn};
 use qmdl_store::RecordingStoreError;
 use rayhunter::Device;
-use stats::get_log;
+use stats::{get_log, get_previous_log};
 use tokio::net::TcpListener;
 use tokio::select;
 use tokio::sync::RwLock;
@@ -64,12 +71,14 @@ type AppRouter = Router<Arc<ServerState>>;
 fn get_router() -> AppRouter {
     Router::new()
         .route("/api/pcap/{name}", get(get_pcap))
+        .route("/api/measurements/{name}", get(get_measurements))
         .route("/api/qmdl/{name}", get(get_qmdl))
         .route("/api/zip/{name}", get(get_zip))
         .route("/api/system-stats", get(get_system_stats))
         .route("/api/update-status", get(get_update_status))
         .route("/api/qmdl-manifest", get(get_qmdl_manifest))
         .route("/api/log", get(get_log))
+        .route("/api/log/previous", get(get_previous_log))
         .route("/api/start-recording", post(start_recording))
         .route("/api/stop-recording", post(stop_recording))
         .route("/api/delete-recording/{name}", post(delete_recording))
@@ -79,6 +88,8 @@ fn get_router() -> AppRouter {
         .route("/api/analysis/{name}", post(start_analysis))
         .route("/api/config", get(get_config))
         .route("/api/config", post(set_config))
+        .route("/api/screen-settings", get(get_screen_settings))
+        .route("/api/screen-settings", post(set_screen_settings))
         .route("/api/analyzers", get(get_analyzers))
         .route("/api/test-notification", post(test_notification))
         .route("/api/wifi-status", get(get_wifi_status))
@@ -225,7 +236,18 @@ async fn run_with_config(
     let notification_service = NotificationService::new(config.ntfy_url.clone());
     let update_status_lock = Arc::new(RwLock::new(UpdateStatus::default()));
 
+    let wifi_status = Arc::new(RwLock::new(WifiStatus::default()));
+    let screen_settings =
+        SettingsStore::load(Path::new(&args.config_path).with_file_name("screen.json"));
+
     if !config.debug_mode {
+        let live = (config.ui_level == UiLevel::Pages
+            && matches!(config.device, Device::Orbic | Device::Moxee))
+        .then(|| {
+            let path = Path::new(&args.config_path).with_file_name("towers.json");
+            SharedLiveData::new(Collection::load(path))
+        });
+
         info!("Starting Diag Thread");
         let gps_fixed_coords = match (config.gps_fixed_latitude, config.gps_fixed_longitude) {
             (Some(lat), Some(lon)) => Some((lat, lon)),
@@ -245,6 +267,7 @@ async fn run_with_config(
             config.min_space_to_continue_recording_mb,
             config.gps_mode,
             gps_fixed_coords,
+            live.clone(),
         );
         info!("Starting UI");
 
@@ -256,7 +279,20 @@ async fn run_with_config(
             Device::Pinephone => display::headless::update_ui,
             Device::Uz801 => display::uz801::update_ui,
         };
-        update_ui(&task_tracker, &config, shutdown_token.clone(), ui_update_rx);
+        match live {
+            Some(live) => display::orbic::run_pages(
+                &task_tracker,
+                &config,
+                shutdown_token.clone(),
+                ui_update_rx,
+                PageSources {
+                    live,
+                    wifi: wifi_status.clone(),
+                    settings: screen_settings.clone(),
+                },
+            ),
+            None => update_ui(&task_tracker, &config, shutdown_token.clone(), ui_update_rx),
+        }
 
         info!("Starting Key Input service");
         key_input::run_key_input_thread(
@@ -311,7 +347,6 @@ async fn run_with_config(
         config.enabled_notifications.clone(),
     );
 
-    let wifi_status = Arc::new(RwLock::new(WifiStatus::default()));
     if !config.debug_mode {
         wifi_station::run_wifi_client(
             &task_tracker,
@@ -356,6 +391,7 @@ async fn run_with_config(
         daemon_restart_token: restart_token.clone(),
         ui_update_sender: Some(ui_update_tx),
         wifi_status,
+        screen_settings,
         wifi_scan_lock: tokio::sync::Mutex::new(()),
         gps_state: Arc::new(tokio::sync::RwLock::new(initial_gps)),
         update_status_lock: update_status_lock.clone(),

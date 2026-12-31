@@ -31,6 +31,7 @@ use crate::analysis::{AnalysisCtrlMessage, AnalysisStatus};
 use crate::config::{Config, GpsMode};
 use crate::diag::DiagDeviceCtrlMessage;
 use crate::display::DisplayState;
+use crate::display::settings::{ScreenSettings, SettingsStore};
 use crate::gps::GpsData;
 use crate::notifications::DEFAULT_NOTIFICATION_TIMEOUT;
 use crate::pcap::{generate_pcap_data, load_gps_records_for_entry};
@@ -47,6 +48,7 @@ pub struct ServerState {
     pub daemon_restart_token: CancellationToken,
     pub ui_update_sender: Option<Sender<DisplayState>>,
     pub wifi_status: Arc<RwLock<wifi_station::WifiStatus>>,
+    pub screen_settings: SettingsStore,
     pub wifi_scan_lock: tokio::sync::Mutex<()>,
     pub gps_state: Arc<RwLock<Option<GpsData>>>,
     pub update_status_lock: Arc<RwLock<UpdateStatus>>,
@@ -519,6 +521,45 @@ pub async fn scan_wifi(
 }
 
 #[cfg_attr(feature = "apidocs", utoipa::path(
+    get,
+    path = "/api/screen-settings",
+    tag = "Configuration",
+    responses(
+        (status = StatusCode::OK, description = "Success", body = ScreenSettings)
+    ),
+    summary = "Get screen settings",
+    description = "Show the settings of the pages on the device's screen."
+))]
+pub async fn get_screen_settings(State(state): State<Arc<ServerState>>) -> Json<ScreenSettings> {
+    Json(state.screen_settings.get())
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    post,
+    path = "/api/screen-settings",
+    tag = "Configuration",
+    request_body(content = ScreenSettings),
+    responses(
+        (status = StatusCode::OK, description = "Success"),
+        (status = StatusCode::INTERNAL_SERVER_ERROR, description = "Failed to save the settings"),
+        (status = 422, description = "Failed to deserialize JSON body")
+    ),
+    summary = "Set screen settings",
+    description = "Change the settings of the pages on the device's screen. They apply within a second, without a restart."
+))]
+pub async fn set_screen_settings(
+    State(state): State<Arc<ServerState>>,
+    Json(settings): Json<ScreenSettings>,
+) -> Result<(), (StatusCode, String)> {
+    state.screen_settings.set(settings).await.map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to save screen settings: {err}"),
+        )
+    })
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
     post,
     path = "/api/debug/display-state",
     tag = "Configuration",
@@ -632,6 +673,7 @@ mod tests {
             daemon_restart_token: CancellationToken::new(),
             ui_update_sender: None,
             wifi_status: Arc::new(RwLock::new(wifi_station::WifiStatus::default())),
+            screen_settings: SettingsStore::load("/tmp/test_screen.json".into()),
             wifi_scan_lock: tokio::sync::Mutex::new(()),
             gps_state: Arc::new(RwLock::new(None)),
             update_status_lock: Arc::new(RwLock::new(UpdateStatus::default())),

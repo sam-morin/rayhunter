@@ -1,7 +1,14 @@
 use rayhunter::analysis::analyzer::EventType;
 use serde::{Deserialize, Serialize};
 
+mod buttons;
+pub mod collection;
 mod generic_framebuffer;
+pub mod live;
+mod pages;
+pub mod player;
+pub mod settings;
+mod text;
 
 pub mod headless;
 pub mod orbic;

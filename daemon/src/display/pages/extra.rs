@@ -1,0 +1,298 @@
+//! More pages: radar, hunt, collection, network, QR code and settings.
+
+use qrcodegen::{QrCode, QrCodeEcc};
+use wifi_station::WifiState;
+
+use super::*;
+
+pub const SETTINGS_ROWS: usize = 6;
+
+pub(super) fn radar(canvas: &mut Canvas, data: &ScreenData, frame: u32) {
+    const CENTER: (i32, i32) = (64, 69);
+    const RADIUS: f32 = 50.0;
+    canvas.header("RADAR", data.good(), data);
+    for radius in [17, 34, 50] {
+        let at = Point::new(CENTER.0 - radius, CENTER.1 - radius);
+        let Ok(()) = Circle::new(at, radius as u32 * 2 + 1)
+            .into_styled(PrimitiveStyle::with_stroke(GRID, 1))
+            .draw(canvas);
+    }
+    canvas.line((14, CENTER.1), (114, CENTER.1), 1, GRID);
+    canvas.line((CENTER.0, 19), (CENTER.0, 119), 1, GRID);
+
+    let on_circle = |degrees: f32, radius: f32| {
+        let angle = degrees.to_radians();
+        (
+            CENTER.0 + (angle.cos() * radius).round() as i32,
+            CENTER.1 + (angle.sin() * radius).round() as i32,
+        )
+    };
+    let sweep = (frame % 24) as f32 * 15.0;
+    for (behind, shade) in [
+        (24.0, 0x0c3a24),
+        (16.0, 0x14603a),
+        (8.0, 0x1f9455),
+        (0.0, 0x2ee67a),
+    ] {
+        let shade = if data.colorblind_mode {
+            // the same shades in blue
+            (shade & 0xff0000) | (shade & 0xff) << 8 | (shade >> 8 & 0xff)
+        } else {
+            shade
+        };
+        canvas.line(CENTER, on_circle(sweep - behind, RADIUS), 2, rgb(shade));
+    }
+
+    // Nobody knows the direction, so each cell just gets its own
+    let direction = |pci: u16| (pci as f32 * 137.5) % 360.0;
+    let distance = |rsrp: f32| {
+        let part = (RSRP_BEST - rsrp) / (RSRP_BEST - RSRP_WORST);
+        8.0 + part.clamp(0.0, 1.0) * (RADIUS - 12.0)
+    };
+    let mut blip = |pci: u16, rsrp: f32, size: i32, color: Rgb888| {
+        let degrees = direction(pci);
+        let (x, y) = on_circle(degrees, distance(rsrp));
+        // brighter just after the sweep went over it
+        let since = (sweep - degrees).rem_euclid(360.0);
+        let grow = i32::from(since < 60.0);
+        let size = size + grow * 2;
+        canvas.rect(x - size / 2, y - size / 2, size, size, color);
+    };
+    for neighbor in data.neighbors.iter().take(16) {
+        blip(neighbor.pci, neighbor.rsrp, 3, BLUE);
+    }
+    if let (Some((_, rsrp)), Some(pci)) = (data.signal.last(), data.serving_pci) {
+        blip(pci, *rsrp, 5, TEXT);
+    }
+    canvas.text(
+        &format!(
+            "{}",
+            data.neighbors.len() + usize::from(data.serving_pci.is_some())
+        ),
+        4,
+        20,
+        &FONT_7X13_BOLD,
+        TEXT,
+    );
+    canvas.text("near", 4, 33, &FONT_5X8, DIM);
+}
+
+/// Whether the signal got better (1), worse (-1) or neither lately
+fn trend(signal: &[(Duration, f32)]) -> i32 {
+    let average = |from: u64, to: u64| {
+        let range = Duration::from_secs(from)..Duration::from_secs(to);
+        let values: Vec<f32> = signal
+            .iter()
+            .filter(|(age, _)| range.contains(age))
+            .map(|(_, rsrp)| *rsrp)
+            .collect();
+        (!values.is_empty()).then(|| values.iter().sum::<f32>() / values.len() as f32)
+    };
+    match (average(0, 8), average(8, 30)) {
+        (Some(now), Some(before)) if now - before >= 2.0 => 1,
+        (Some(now), Some(before)) if before - now >= 2.0 => -1,
+        _ => 0,
+    }
+}
+
+pub(super) fn hunt(canvas: &mut Canvas, data: &ScreenData, frame: u32) {
+    const BLOCKS: i32 = 14;
+    canvas.header("HUNT", ORANGE, data);
+    let Some((age, rsrp)) = data.signal.last() else {
+        canvas.text_center("Listening...", 48, &FONT_7X13_BOLD, TEXT);
+        canvas.text_center("no signal data yet", 66, &FONT_6X10, DIM);
+        return;
+    };
+    canvas.text_center(&format!("{rsrp:.0}"), 22, &FONT_10X20, TEXT);
+    canvas.text_center("dBm", 41, &FONT_5X8, DIM);
+
+    let part = ((rsrp - RSRP_WORST) / (RSRP_BEST - RSRP_WORST)).clamp(0.0, 1.0);
+    let lit = (part * BLOCKS as f32).round() as i32;
+    for i in 0..BLOCKS {
+        let color = match i {
+            _ if i >= lit => GRID,
+            0..=3 => BLUE,
+            4..=7 => YELLOW,
+            8..=10 => ORANGE,
+            _ => RED,
+        };
+        let height = 8 + i;
+        canvas.rect(9 + i * 8, 78 - height, 6, height, color);
+    }
+    canvas.text("cold", 9, 81, &FONT_5X8, DIM);
+    canvas.text_right("hot", W - 9, 81, &FONT_5X8, DIM);
+
+    let blink = frame % 4 < 3;
+    let (text, color) = match trend(&data.signal) {
+        _ if age.as_secs() > 10 => ("no update", DIM),
+        1 => (if blink { "> WARMER <" } else { "  WARMER  " }, RED),
+        -1 => ("colder...", BLUE),
+        _ => ("steady", TEXT),
+    };
+    canvas.text_center(text, 94, &FONT_7X13_BOLD, color);
+    let name = data.tower.as_ref().map(|t| {
+        let name = carrier(&t.plmn).unwrap_or("site");
+        format!("{name} {}", t.cell >> 8)
+    });
+    canvas.text_center(&name.unwrap_or_default(), 109, &FONT_5X8, DIM);
+}
+
+pub(super) fn collection(canvas: &mut Canvas, data: &ScreenData) {
+    canvas.header("COLLECTION", YELLOW, data);
+    canvas.text(&data.collected.to_string(), 5, 20, &FONT_10X20, TEXT);
+    let x = 10 + data.collected.to_string().len() as i32 * 10;
+    canvas.text("towers", x, 20, &FONT_6X10, TEXT);
+    canvas.text("so far", x, 30, &FONT_6X10, DIM);
+    if data.latest_towers.is_empty() {
+        canvas.text_center("go find some!", 66, &FONT_6X10, DIM);
+        return;
+    }
+    for (i, tower) in data.latest_towers.iter().take(4).enumerate() {
+        let y = 44 + i as i32 * 18;
+        canvas.rect(3, y, W - 6, 16, PANEL);
+        canvas.rect(3, y, 3, 16, if i == 0 { data.good() } else { GRID });
+        let name = carrier(&tower.plmn).unwrap_or(&tower.plmn);
+        canvas.text(name, 9, y, &FONT_5X8, TEXT);
+        canvas.text(&tower.site.to_string(), 9, y + 8, &FONT_5X8, DIM);
+        let visits = format!("x{}", tower.visits);
+        canvas.text_right(&visits, W - 6, y + 3, &FONT_6X10, YELLOW);
+    }
+}
+
+pub(super) fn network(canvas: &mut Canvas, data: &ScreenData) {
+    canvas.header("NETWORK", BLUE, data);
+    let (state, color) = match data.wifi.state {
+        WifiState::Connected => ("Connected", data.good()),
+        WifiState::Disabled => ("Wi-Fi is off", DIM),
+        WifiState::Connecting => ("Connecting...", YELLOW),
+        WifiState::Recovering | WifiState::DataPathDead => ("Reconnecting", ORANGE),
+        WifiState::Failed => ("Failed", RED),
+    };
+    canvas.text(state, 5, 21, &FONT_7X13_BOLD, color);
+    let y = 38;
+    canvas.text("wi-fi", 5, y, &FONT_5X8, DIM);
+    let ssid = data.wifi.ssid.as_deref().unwrap_or("none");
+    for (i, line) in wrap(ssid, 23, 2).iter().enumerate() {
+        canvas.text(line, 5, y + 9 + i as i32 * 9, &FONT_5X8, TEXT);
+    }
+    canvas.text("open in a browser", 5, 70, &FONT_5X8, DIM);
+    let address = web_address(data);
+    for (i, line) in wrap(address.trim_start_matches("http://"), 20, 2)
+        .iter()
+        .enumerate()
+    {
+        canvas.text(line, 5, 80 + i as i32 * 10, &FONT_6X10, TEXT);
+    }
+    if data.wifi.ip.is_none() {
+        canvas.text("on the Orbic's hotspot", 5, 98, &FONT_5X8, DIM);
+    }
+}
+
+pub fn web_address(data: &ScreenData) -> String {
+    let ip = data.wifi.ip.as_deref().unwrap_or("192.168.1.1");
+    format!("http://{ip}:{}", data.port)
+}
+
+pub(super) fn qr(canvas: &mut Canvas, data: &ScreenData) {
+    canvas.header("SCAN ME", TEXT, data);
+    let address = web_address(data);
+    let Ok(code) = QrCode::encode_text(&address, QrCodeEcc::Medium) else {
+        canvas.text_center("no QR code", 60, &FONT_6X10, DIM);
+        return;
+    };
+    // the code must have a white border of four modules
+    let modules = code.size() + 8;
+    let scale = 103 / modules;
+    let size = modules * scale;
+    let (left, top) = ((W - size) / 2, 18 + (103 - size) / 2);
+    canvas.rect(left, top, size, size, TEXT);
+    for y in 0..code.size() {
+        for x in 0..code.size() {
+            if code.get_module(x, y) {
+                let at = (left + (x + 4) * scale, top + (y + 4) * scale);
+                canvas.rect(at.0, at.1, scale, scale, rgb(0));
+            }
+        }
+    }
+}
+
+/// `chosen` is the row that's being changed, if any.
+pub fn render_settings(data: &ScreenData, chosen: Option<usize>) -> Canvas {
+    let mut canvas = Canvas::new(BACKGROUND);
+    canvas.header("SETTINGS", TEXT, data);
+    let on_off = |on| if on { "on" } else { "off" };
+    let settings = &data.settings;
+    let rows: [(&str, &str); SETTINGS_ROWS] = [
+        ("screen on", settings.stay_on.name()),
+        ("auto flip", on_off(settings.auto_flip)),
+        ("theme", settings.theme.name()),
+        ("new towers", on_off(settings.new_tower_popup)),
+        ("Orbic menu", ">"),
+        ("done", ""),
+    ];
+    for (i, (label, value)) in rows.into_iter().enumerate() {
+        let y = 19 + i as i32 * 14;
+        let is_chosen = chosen == Some(i);
+        if is_chosen {
+            canvas.rect(2, y, W - 4, 13, BLUE);
+        }
+        // dark on bright, which is readable in each theme
+        let (label_color, value_color) = if is_chosen {
+            (BACKGROUND, BACKGROUND)
+        } else {
+            (DIM, TEXT)
+        };
+        canvas.text(label, 6, y + 1, &FONT_6X10, label_color);
+        canvas.text_right(value, W - 6, y + 1, &FONT_6X10, value_color);
+    }
+    let hint = match chosen {
+        None => "hold Menu to change",
+        Some(_) => "tap: next  hold: change",
+    };
+    canvas.text_center(hint, 108, &FONT_5X8, YELLOW);
+    canvas.dots(Page::Settings);
+    canvas.themed(settings.theme)
+}
+
+/// Celebrates a tower that was never seen before.
+pub fn render_new_tower(data: &ScreenData, frame: u32) -> Canvas {
+    let mut canvas = Canvas::new(rgb(0x0a2440));
+    for i in 0..18_i32 {
+        let x = (i * 47 + 11) % W;
+        let y = (i * 31 + frame as i32 * (3 + i % 3)) % W;
+        let color = [YELLOW, GREEN, BLUE, ORANGE][i as usize % 4];
+        canvas.rect(x, y, 3, 3, color);
+    }
+    canvas.rect(6, 30, W - 12, 66, PANEL);
+    let color = if frame.is_multiple_of(2) {
+        YELLOW
+    } else {
+        TEXT
+    };
+    canvas.text_center("NEW TOWER!", 35, &FONT_10X20, color);
+    if let Some(tower) = &data.tower {
+        let name = carrier(&tower.plmn).unwrap_or(&tower.plmn);
+        canvas.text_center(name, 57, &FONT_7X13_BOLD, TEXT);
+        canvas.text_center(&(tower.cell >> 8).to_string(), 71, &FONT_6X10, DIM);
+    }
+    let count = format!("#{} in your collection", data.collected);
+    canvas.text_center(&count, 84, &FONT_5X8, YELLOW);
+    canvas.themed(data.settings.theme)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_trend() {
+        let signal = |old: f32, new: f32| {
+            let point = |age, rsrp| (Duration::from_secs(age), rsrp);
+            [point(25, old), point(15, old), point(6, new), point(1, new)]
+        };
+        assert_eq!(trend(&signal(-100.0, -90.0)), 1);
+        assert_eq!(trend(&signal(-90.0, -100.0)), -1);
+        assert_eq!(trend(&signal(-90.0, -91.0)), 0);
+        assert_eq!(trend(&[]), 0);
+    }
+}

@@ -13,6 +13,8 @@ colorblind_mode = false
 # 2 = Demo Mode, display a fun orca gif
 # 3 = display the EFF logo
 # 4 = High Visibility mode, fill the entire screen with the status color (green=running, white=paused, red=warnings)
+# 5 = Pages with status, tower, signal and warnings (Orbic only). Menu flips the page,
+#     holding it opens the Orbic's own menu.
 #
 # TP-Link with one-bit display:
 # 0 = invisible mode

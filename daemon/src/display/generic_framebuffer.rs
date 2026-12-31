@@ -1,19 +1,22 @@
 use async_trait::async_trait;
 use image::{AnimationDecoder, DynamicImage, codecs::gif::GifDecoder, imageops::FilterType};
 use std::io::Cursor;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::battery::{BatteryState, LOW_BATTERY_LEVEL, get_battery_status};
 use crate::config::{self, UiLevel};
 use crate::display::DisplayState;
+use crate::display::text::{Bitmap, battery_bitmap};
 use rayhunter::analysis::analyzer::EventType;
 
-use log::{error, info};
+use log::{error, info, warn};
 use tokio::sync::mpsc::Receiver;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use include_dir::{Dir, include_dir};
 
 const REFRESH_RATE: u64 = 1000; //how often in milliseconds to refresh the display
+const BATTERY_REFRESH: Duration = Duration::from_secs(15);
 
 #[derive(Copy, Clone)]
 pub struct Dimensions {
@@ -88,6 +91,25 @@ pub trait GenericFramebuffer: Send + 'static {
     fn dimensions(&self) -> Dimensions;
 
     async fn write_buffer(&mut self, buffer: Vec<(u8, u8, u8)>); // rgb, row-wise, left-to-right, top-to-bottom
+
+    /// Whether [Self::write_rect] works, which showing the battery level needs.
+    fn supports_rect(&self) -> bool {
+        false
+    }
+
+    /// Draws a bitmap at a position, leaving the rest of the screen alone.
+    async fn write_rect(&mut self, _x: u32, _y: u32, _bitmap: &Bitmap) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    /// Shows the battery level in the bottom right corner.
+    async fn draw_battery(&mut self, battery: &BatteryState) -> std::io::Result<()> {
+        let bitmap = battery_bitmap(battery, LOW_BATTERY_LEVEL);
+        let Dimensions { width, height } = self.dimensions();
+        let x = width.saturating_sub(bitmap.width);
+        let y = height.saturating_sub(bitmap.height);
+        self.write_rect(x, y, &bitmap).await
+    }
 
     async fn write_dynamic_image(&mut self, img: DynamicImage) {
         let dimensions = self.dimensions();
@@ -182,6 +204,7 @@ pub fn update_ui(
     }
 
     let colorblind_mode = config.colorblind_mode;
+    let device = config.device.clone();
     let mut display_style = display_style_from_state(DisplayState::Recording, colorblind_mode);
 
     task_tracker.spawn(async move {
@@ -202,6 +225,9 @@ pub fn update_ui(
                     .contents(),
             );
         }
+        let mut show_battery = fb.supports_rect();
+        let mut battery: Option<BatteryState> = None;
+        let mut battery_read_at: Option<Instant> = None;
         loop {
             if shutdown_token.is_cancelled() {
                 info!("received UI shutdown");
@@ -235,6 +261,20 @@ pub fn update_ui(
             let (color, pattern) = display_style;
             fb.draw_patterned_line(color, status_bar_height, pattern)
                 .await;
+
+            if show_battery {
+                if battery_read_at.is_none_or(|at| at.elapsed() >= BATTERY_REFRESH) {
+                    // the battery worker already logs errors
+                    battery = get_battery_status(&device).await.ok();
+                    battery_read_at = Some(Instant::now());
+                }
+                if let Some(battery) = &battery
+                    && let Err(e) = fb.draw_battery(battery).await
+                {
+                    warn!("can't show the battery level: {e}");
+                    show_battery = false;
+                }
+            }
             tokio::time::sleep(Duration::from_millis(REFRESH_RATE)).await;
         }
     });

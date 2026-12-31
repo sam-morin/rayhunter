@@ -18,6 +18,7 @@
     import ExpandableInput from './ExpandableInput.svelte';
     import CheckboxField from './CheckboxField.svelte';
     import FormField from './FormField.svelte';
+    import ScreenSettings from './ScreenSettings.svelte';
 
     let { shown = $bindable() }: { shown: boolean } = $props();
     let config = $state<Config | null>(null);
@@ -183,8 +184,13 @@
                         <option value={2}>Demo mode (orca gif)</option>
                         <option value={3}>EFF logo</option>
                         <option value={4}>High visibility (full screen color)</option>
+                        <option value={5}>Pages (tower, signal and warnings; Orbic only)</option>
                     </select>
                 </FormField>
+
+                {#if config.ui_level === 5}
+                    <ScreenSettings />
+                {/if}
 
                 <FormField id="key_input_mode" label="Device Input Mode">
                     <select

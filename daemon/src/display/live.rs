@@ -1,0 +1,357 @@
+//! What the pages show, collected while recording.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use rayhunter::analysis::analyzer::Event;
+use rayhunter::measurements::{Measurement, Reading};
+
+use crate::battery::BatteryState;
+use wifi_station::WifiStatus;
+
+use crate::display::DisplayState;
+use crate::display::collection::Collection;
+use crate::display::pages::{GRAPH_SPAN, Neighbor, ScreenData, Tower, Warning};
+use crate::display::settings::ScreenSettings;
+
+/// Time between points of the signal graph
+const SIGNAL_INTERVAL: Duration = Duration::from_secs(5);
+const NEIGHBOR_MAX_AGE: Duration = Duration::from_secs(60);
+const MAX_WARNINGS: usize = 10;
+const MAX_TOWERS: usize = 256;
+
+/// PCI and EARFCN, which together tell nearby cells apart
+type CellKey = (u16, u32);
+
+#[derive(Default)]
+pub struct LiveData {
+    recording_since: Option<Instant>,
+    serving: Option<CellKey>,
+    towers: HashMap<CellKey, Tower>,
+    signal: Vec<(Instant, f32)>,
+    neighbors: HashMap<CellKey, (Instant, f32)>,
+    warnings: Vec<Warning>,
+    warning_count: usize,
+    pub collection: Collection,
+    /// Set once for each new one
+    pub found_new_tower: bool,
+}
+
+/// The part of what's on the screen that doesn't come from the recording
+#[derive(Clone, Default)]
+pub struct Surroundings {
+    pub battery: Option<BatteryState>,
+    pub wifi: WifiStatus,
+    pub port: u16,
+    pub settings: ScreenSettings,
+    pub colorblind_mode: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct SharedLiveData(Arc<Mutex<LiveData>>);
+
+impl SharedLiveData {
+    pub fn new(collection: Collection) -> Self {
+        let live = LiveData {
+            collection,
+            ..Default::default()
+        };
+        SharedLiveData(Arc::new(Mutex::new(live)))
+    }
+
+    /// Never panics, as a problem with the screen must not stop the recording.
+    pub fn lock(&self) -> MutexGuard<'_, LiveData> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl LiveData {
+    pub fn recording_started(&mut self, now: Instant) {
+        self.recording_since = Some(now);
+        self.warnings.clear();
+        self.warning_count = 0;
+    }
+
+    pub fn recording_stopped(&mut self) {
+        self.recording_since = None;
+    }
+
+    pub fn add_measurement(&mut self, measurement: Measurement, now: Instant) {
+        match measurement.reading {
+            Reading::Cell {
+                plmn,
+                tac,
+                cell,
+                pci,
+                earfcn,
+            } => {
+                if self.towers.len() >= MAX_TOWERS {
+                    self.towers.clear();
+                }
+                let tower = Tower {
+                    plmn: plmn.replace('-', ""),
+                    tac,
+                    cell,
+                    earfcn,
+                };
+                self.towers.insert((pci, earfcn), tower);
+            }
+            Reading::Serving(signal) => {
+                self.serving = Some((signal.pci, signal.earfcn));
+                if let Some(tower) = self.towers.get(&(signal.pci, signal.earfcn)) {
+                    let day = rayhunter::clock::get_adjusted_now().format("%Y-%m-%d");
+                    let (plmn, site) = (&tower.plmn, tower.cell >> 8);
+                    if self.collection.using(plmn, site, &day.to_string(), now) {
+                        self.found_new_tower = true;
+                    }
+                }
+                self.signal
+                    .retain(|(at, _)| now.duration_since(*at) <= GRAPH_SPAN);
+                // the last point keeps moving until its time is over
+                let previous = self.signal.len().checked_sub(2);
+                let is_new = match previous.map(|i| self.signal[i].0) {
+                    Some(at) => now.duration_since(at) >= SIGNAL_INTERVAL * 2,
+                    None => true,
+                };
+                if !is_new {
+                    self.signal.pop();
+                    let at = previous.map_or(now, |i| self.signal[i].0 + SIGNAL_INTERVAL);
+                    self.signal.push((at.min(now), signal.rsrp));
+                } else {
+                    self.signal.push((now, signal.rsrp));
+                }
+            }
+            Reading::Neighbor(signal) => {
+                self.neighbors
+                    .retain(|_, (at, _)| now.duration_since(*at) <= NEIGHBOR_MAX_AGE);
+                self.neighbors
+                    .insert((signal.pci, signal.earfcn), (now, signal.rsrp));
+            }
+        }
+    }
+
+    pub fn add_warning(&mut self, event: Event, time: String) {
+        self.warning_count += 1;
+        // the same thing often happens many times in a row
+        if let Some(last) = self.warnings.first_mut()
+            && last.message == event.message
+        {
+            last.time = time;
+            return;
+        }
+        let warning = Warning {
+            event_type: event.event_type,
+            time,
+            message: event.message,
+        };
+        self.warnings.insert(0, warning);
+        self.warnings.truncate(MAX_WARNINGS);
+    }
+
+    pub fn snapshot(
+        &self,
+        state: DisplayState,
+        surroundings: Surroundings,
+        now: Instant,
+    ) -> ScreenData {
+        let mut neighbors: Vec<Neighbor> = self
+            .neighbors
+            .iter()
+            .filter(|(key, (at, _))| {
+                now.duration_since(*at) <= NEIGHBOR_MAX_AGE && Some(**key) != self.serving
+            })
+            .map(|((pci, _), (_, rsrp))| Neighbor {
+                pci: *pci,
+                rsrp: *rsrp,
+            })
+            .collect();
+        neighbors.sort_by(|a, b| b.rsrp.total_cmp(&a.rsrp));
+        let tower = self.serving.and_then(|key| self.towers.get(&key)).cloned();
+        let visits = tower
+            .as_ref()
+            .and_then(|t| self.collection.get(&t.plmn, t.cell >> 8))
+            .map(|seen| seen.visits);
+        ScreenData {
+            state,
+            battery: surroundings.battery,
+            recording_for: self.recording_since.map(|at| now.duration_since(at)),
+            tower,
+            signal: self
+                .signal
+                .iter()
+                .map(|(at, rsrp)| (now.duration_since(*at), *rsrp))
+                .filter(|(age, _)| *age <= GRAPH_SPAN)
+                .collect(),
+            serving_pci: self.serving.map(|(pci, _)| pci),
+            neighbors,
+            visits,
+            collected: self.collection.count(),
+            latest_towers: self.collection.latest(4),
+            wifi: surroundings.wifi,
+            port: surroundings.port,
+            settings: surroundings.settings,
+            warnings: self.warnings.clone(),
+            warning_count: self.warning_count,
+            colorblind_mode: surroundings.colorblind_mode,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rayhunter::analysis::analyzer::EventType;
+    use rayhunter::measurements::Signal;
+
+    fn signal(pci: u16, rsrp: f32) -> Signal {
+        Signal {
+            pci,
+            earfcn: 5230,
+            rsrp,
+            rsrq: -10.0,
+            rssi: -60.0,
+        }
+    }
+
+    fn measurement(reading: Reading) -> Measurement {
+        Measurement { ts_ms: 0, reading }
+    }
+
+    fn event(message: &str) -> Event {
+        Event {
+            event_type: EventType::Low,
+            message: message.to_string(),
+        }
+    }
+
+    fn snapshot(live: &LiveData, now: Instant) -> ScreenData {
+        live.snapshot(DisplayState::Recording, Surroundings::default(), now)
+    }
+
+    #[test]
+    fn test_tower_is_the_serving_one() {
+        let start = Instant::now();
+        let mut live = LiveData::default();
+        for (pci, cell) in [(1, 100), (2, 200)] {
+            let reading = Reading::Cell {
+                plmn: "311-480".to_string(),
+                tac: 1,
+                cell,
+                pci,
+                earfcn: 5230,
+            };
+            live.add_measurement(measurement(reading), start);
+        }
+        assert!(snapshot(&live, start).tower.is_none());
+        live.add_measurement(measurement(Reading::Serving(signal(1, -90.0))), start);
+        let tower = snapshot(&live, start).tower.unwrap();
+        assert_eq!((tower.cell, tower.plmn.as_str()), (100, "311480"));
+        assert!(std::mem::take(&mut live.found_new_tower));
+        assert_eq!(snapshot(&live, start).visits, Some(1));
+        assert_eq!(snapshot(&live, start).collected, 1);
+        live.add_measurement(measurement(Reading::Serving(signal(3, -90.0))), start);
+        assert!(snapshot(&live, start).tower.is_none());
+    }
+
+    #[test]
+    fn test_signal_graph_is_thinned_and_expires() {
+        let start = Instant::now();
+        let mut live = LiveData::default();
+        for i in 0..6000 {
+            let now = start + Duration::from_millis(i * 100);
+            live.add_measurement(
+                measurement(Reading::Serving(signal(1, -(i as f32) / 100.0))),
+                now,
+            );
+        }
+        let end = start + Duration::from_millis(599_900);
+        let data = snapshot(&live, end);
+        assert!(
+            (55..=65).contains(&data.signal.len()),
+            "{}",
+            data.signal.len()
+        );
+        assert_eq!(data.signal.last().unwrap().1, -59.99);
+        assert!(data.signal.is_sorted_by(|a, b| a.0 >= b.0));
+        assert!(snapshot(&live, end + GRAPH_SPAN * 2).signal.is_empty());
+    }
+
+    #[test]
+    fn test_neighbors() {
+        let start = Instant::now();
+        let mut live = LiveData::default();
+        live.add_measurement(measurement(Reading::Serving(signal(1, -80.0))), start);
+        for (pci, rsrp) in [(1, -80.0), (2, -110.0), (3, -95.0), (2, -105.0)] {
+            live.add_measurement(measurement(Reading::Neighbor(signal(pci, rsrp))), start);
+        }
+        let neighbors = snapshot(&live, start).neighbors;
+        let rsrps: Vec<_> = neighbors.iter().map(|n| n.rsrp).collect();
+        assert_eq!(rsrps, [-95.0, -105.0]);
+        let later = start + NEIGHBOR_MAX_AGE * 2;
+        assert!(snapshot(&live, later).neighbors.is_empty());
+    }
+
+    #[test]
+    fn test_warnings() {
+        let start = Instant::now();
+        let mut live = LiveData::default();
+        live.recording_started(start);
+        for (message, time) in [("a", "1"), ("b", "2"), ("b", "3")] {
+            live.add_warning(event(message), time.to_string());
+        }
+        let data = snapshot(&live, start + Duration::from_secs(9));
+        let shown: Vec<_> = data
+            .warnings
+            .iter()
+            .map(|w| (w.message.as_str(), w.time.as_str()))
+            .collect();
+        assert_eq!(shown, [("b", "3"), ("a", "1")]);
+        assert_eq!(data.warning_count, 3);
+        assert_eq!(data.recording_for, Some(Duration::from_secs(9)));
+
+        live.recording_stopped();
+        assert_eq!(snapshot(&live, start).warning_count, 3);
+        live.recording_started(start);
+        assert_eq!(snapshot(&live, start).warning_count, 0);
+    }
+
+    /// Draws the pages as they'd have looked at the end of a recording:
+    /// `QMDL=file.qmdl.gz PREVIEW_DIR=folder cargo test --lib replay_recording -- --ignored`
+    #[tokio::test]
+    #[ignore]
+    async fn replay_recording() {
+        use crate::display::pages::{Page, render};
+        let path = std::env::var("QMDL").unwrap();
+        let file = tokio::fs::File::open(&path).await.unwrap();
+        let reader = tokio::io::BufReader::new(file);
+        let mut reader = rayhunter::qmdl::QmdlMessageReader::new(reader)
+            .await
+            .unwrap();
+
+        let start = Instant::now();
+        let mut live = LiveData::default();
+        live.recording_started(start);
+        let (mut first_ms, mut now) = (None, start);
+        while let Some(message) = reader.get_next_message().await.unwrap() {
+            let Ok(message) = message else { continue };
+            for measurement in rayhunter::measurements::extract(message) {
+                let first = *first_ms.get_or_insert(measurement.ts_ms);
+                let age = Duration::from_millis((measurement.ts_ms - first).max(0) as u64);
+                now = now.max(start + age);
+                live.add_measurement(measurement, now);
+            }
+        }
+        let data = snapshot(&live, now);
+        println!(
+            "{} points, {} neighbors, tower known: {}, {:?}",
+            data.signal.len(),
+            data.neighbors.len(),
+            data.tower.is_some(),
+            data.recording_for
+        );
+        for page in Page::ALL {
+            crate::display::pages::save_preview(&format!("real-{page:?}"), &render(page, &data, 4));
+        }
+    }
+}

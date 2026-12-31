@@ -1,5 +1,5 @@
 use crate::gps::{GpsRecord, load_gps_records};
-use crate::qmdl_store::FileKind;
+use crate::qmdl_store::{FileKind, RecordingStore};
 use crate::server::ServerState;
 
 use crate::config::GpsMode;
@@ -14,6 +14,7 @@ use rayhunter::gsmtap::parser as gsmtap_parser;
 use rayhunter::pcap::{GpsPoint, GsmtapPcapWriter};
 use rayhunter::qmdl::QmdlMessageReader;
 use std::sync::Arc;
+use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, duplex};
 use tokio_util::io::ReaderStream;
 
@@ -40,9 +41,31 @@ pub async fn get_pcap(
     if qmdl_name.ends_with("pcapng") {
         qmdl_name = qmdl_name.trim_end_matches(".pcapng").to_string();
     }
-    let (entry_index, entry) = qmdl_store.entry_for_name(&qmdl_name).ok_or((
+    let (entry_index, qmdl_reader) = open_recording(&qmdl_store, &qmdl_name).await?;
+    let (reader, writer) = duplex(1024);
+    let gps_records = load_gps_records_for_entry(&state, entry_index).await;
+    drop(qmdl_store);
+
+    tokio::spawn(async move {
+        if let Err(e) = generate_pcap_data(writer, qmdl_reader, gps_records).await {
+            error!("failed to generate PCAP: {e:?}");
+        }
+    });
+
+    let headers = [(CONTENT_TYPE, "application/vnd.tcpdump.pcap")];
+    let body = Body::from_stream(ReaderStream::new(reader));
+    Ok((headers, body).into_response())
+}
+
+/// Opens the QMDL of a recording for conversion, with errors ready to be sent
+/// to the client.
+pub(crate) async fn open_recording(
+    qmdl_store: &RecordingStore,
+    name: &str,
+) -> Result<(usize, QmdlMessageReader<File>), (StatusCode, String)> {
+    let (entry_index, entry) = qmdl_store.entry_for_name(name).ok_or((
         StatusCode::NOT_FOUND,
-        format!("couldn't find manifest entry with name {qmdl_name}"),
+        format!("couldn't find manifest entry with name {name}"),
     ))?;
     if entry.qmdl_size_bytes == 0 {
         return Err((
@@ -58,19 +81,7 @@ pub async fn get_pcap(
     let qmdl_reader = QmdlMessageReader::new(qmdl_file)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:?}")))?;
-    let (reader, writer) = duplex(1024);
-    let gps_records = load_gps_records_for_entry(&state, entry_index).await;
-    drop(qmdl_store);
-
-    tokio::spawn(async move {
-        if let Err(e) = generate_pcap_data(writer, qmdl_reader, gps_records).await {
-            error!("failed to generate PCAP: {e:?}");
-        }
-    });
-
-    let headers = [(CONTENT_TYPE, "application/vnd.tcpdump.pcap")];
-    let body = Body::from_stream(ReaderStream::new(reader));
-    Ok((headers, body).into_response())
+    Ok((entry_index, qmdl_reader))
 }
 
 pub(crate) async fn load_gps_records_for_entry(

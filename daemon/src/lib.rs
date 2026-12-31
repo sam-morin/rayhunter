@@ -8,6 +8,7 @@ pub mod error;
 pub mod gps;
 pub mod http_client;
 pub mod key_input;
+pub mod measurements;
 pub mod notifications;
 pub mod pcap;
 pub mod qmdl_store;
@@ -32,12 +33,14 @@ use utoipa::OpenApi;
     ),
     paths(
         pcap::get_pcap,
+        measurements::get_measurements,
         server::get_qmdl,
         server::get_zip,
         stats::get_system_stats,
         stats::get_qmdl_manifest,
         stats::get_update_status,
         stats::get_log,
+        stats::get_previous_log,
         diag::start_recording,
         diag::stop_recording,
         diag::delete_recording,
@@ -47,6 +50,8 @@ use utoipa::OpenApi;
         analysis::start_analysis,
         server::get_config,
         server::set_config,
+        server::get_screen_settings,
+        server::set_screen_settings,
         server::get_analyzers,
         server::test_notification,
         server::get_time,

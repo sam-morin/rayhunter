@@ -20,4 +20,10 @@ default-members = [
     "telcom-parser",
     "installer",
 ]
+exclude = ["vendor/wifi-station"]
 resolver = "2"
+
+# wifi-station 0.10.1 plus fixes for networks that share the hotspot's address
+# range. See vendor/wifi-station/CHANGES.md.
+[patch.crates-io]
+wifi-station = { path = "vendor/wifi-station" }

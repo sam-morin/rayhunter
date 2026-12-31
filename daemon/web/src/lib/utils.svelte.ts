@@ -76,6 +76,21 @@ export interface Config {
     gps_fixed_longitude: number | null;
 }
 
+export interface ScreenSettings {
+    stay_on: 'half_minute' | 'five_minutes' | 'charging' | 'always';
+    auto_flip: boolean;
+    theme: 'ocean' | 'game_boy' | 'matrix' | 'amber';
+    new_tower_popup: boolean;
+}
+
+export async function get_screen_settings(): Promise<ScreenSettings> {
+    return JSON.parse(await req('GET', '/api/screen-settings'));
+}
+
+export async function set_screen_settings(settings: ScreenSettings): Promise<void> {
+    await req('POST', '/api/screen-settings', settings);
+}
+
 export interface WifiStatus {
     state: string;
     ssid?: string;
