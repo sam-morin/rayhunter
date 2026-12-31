@@ -1,226 +1,190 @@
 <script lang="ts">
-    import { ManifestEntry } from '$lib/manifest.svelte';
+    import type { ManifestEntry } from '$lib/manifest.svelte';
     import {
         get_manifest,
         get_system_stats,
         get_update_status,
         get_gps,
         get_config,
-        GpsMode,
+        type Config,
         type UpdateStatus,
         type GpsData,
     } from '$lib/utils.svelte';
-    import ManifestTable from '$lib/components/ManifestTable.svelte';
-    import Card from '$lib/components/ManifestCard.svelte';
     import type { SystemStats } from '$lib/systemStats';
     import { AnalysisManager } from '$lib/analysisManager.svelte';
-    import SystemStatsTable from '$lib/components/SystemStatsTable.svelte';
-    import DeleteAllButton from '$lib/components/DeleteAllButton.svelte';
-    import RecordingControls from '$lib/components/RecordingControls.svelte';
-    import ConfigForm from '$lib/components/ConfigForm.svelte';
+    import {
+        get_live,
+        get_marks,
+        get_towers,
+        poll,
+        type Live,
+        type Mark,
+        type Towers,
+    } from '$lib/live';
+    import { load_screen_settings } from '$lib/screen.svelte';
     import ActionErrors from '$lib/components/ActionErrors.svelte';
-    import ClockDriftAlert from '$lib/components/ClockDriftAlert.svelte';
-    import LogView from '$lib/components/LogView.svelte';
-    import UpdateNotice from '$lib/components/UpdateNotice.svelte';
     import Alert from '$lib/components/Alert.svelte';
-    import NavItem from '$lib/components/NavItem.svelte';
+    import ClockDriftAlert from '$lib/components/ClockDriftAlert.svelte';
+    import ConfigForm from '$lib/components/ConfigForm.svelte';
+    import LiveTab from '$lib/components/LiveTab.svelte';
+    import LogView from '$lib/components/LogView.svelte';
     import NoDiagMessagesAlert from '$lib/components/NoDiagMessagesAlert.svelte';
+    import RecordingsTab from '$lib/components/RecordingsTab.svelte';
     import ThemeToggle from '$lib/components/ThemeToggle.svelte';
+    import TowersTab from '$lib/components/TowersTab.svelte';
+    import UpdateNotice from '$lib/components/UpdateNotice.svelte';
+
+    // each with the path of its icon
+    const TABS = [
+        { id: 'live', label: 'Live', icon: 'M2 12h4l3-8 5 16 3-8h5' },
+        { id: 'recordings', label: 'Recordings', icon: 'M4 6h16M4 12h16M4 18h10' },
+        {
+            id: 'towers',
+            label: 'Towers',
+            icon: 'M12 10v11M8 21l4-11 4 11M7.5 4.5a6 6 0 0 0 0 8M16.5 4.5a6 6 0 0 1 0 8M4.5 2a10 10 0 0 0 0 13M19.5 2a10 10 0 0 1 0 13',
+        },
+        {
+            id: 'settings',
+            label: 'Settings',
+            icon: 'M4 7h10M18 7h2M4 17h2M10 17h10M16 5v4M8 15v4',
+        },
+    ];
+    const LINKS = [
+        { label: 'Docs', href: 'https://efforg.github.io/rayhunter/' },
+        { label: 'Report an issue', href: 'https://github.com/EFForg/rayhunter/issues' },
+        { label: 'Donate to EFF', href: 'https://eff.org/donate-rayhunter' },
+    ];
 
     let manager: AnalysisManager = new AnalysisManager();
+    let tab = $state('live');
     let loaded = $state(false);
-    let filter_threshold: boolean = $state(false);
     let entries: ManifestEntry[] = $state([]);
     let current_entry: ManifestEntry | undefined = $state(undefined);
-    let system_stats: SystemStats | undefined = $state(undefined);
+    let system_stats = $state<SystemStats | undefined>();
+    let live: Live | null = $state(null);
+    let marks: Mark[] = $state([]);
+    let towers: Towers | null = $state(null);
+    let config: Config | null = $state(null);
+    let gps_data: GpsData | null = $state(null);
+    let update_status: UpdateStatus | null = $state(null);
     let update_error: string | undefined = $state(undefined);
     let logview_shown: boolean = $state(false);
-    let config_shown: boolean = $state(false);
-    let gps_data: GpsData | null = $state(null);
-    let gps_mode: GpsMode = $state(GpsMode.Disabled);
-    let update_status: UpdateStatus | null = $state(null);
+    let battery = $derived(system_stats?.battery_status);
+
+    // The tab is part of the address, so that reloading and going back work.
+    function read_tab() {
+        const id = location.hash.slice(1);
+        tab = TABS.some((t) => t.id === id) ? id : 'live';
+    }
+
     $effect(() => {
-        const interval = setInterval(async () => {
+        read_tab();
+    });
+
+    $effect(() =>
+        poll(async () => {
             try {
-                // Don't update UI if browser tab isn't visible
-                if (document.hidden) {
-                    return;
-                }
-
                 await manager.update();
-                let new_manifest = await get_manifest();
-                await new_manifest.set_analysis_status(manager);
-                entries = filter_threshold
-                    ? new_manifest.entries.filter((e) => e.get_num_warnings())
-                    : new_manifest.entries;
-
-                current_entry = new_manifest.current_entry;
-
+                const manifest = await get_manifest();
+                await manifest.set_analysis_status(manager);
+                entries = manifest.entries;
+                current_entry = manifest.current_entry;
                 system_stats = await get_system_stats();
-                // Allow update status to fail
-                try {
-                    update_status = await get_update_status();
-                } catch (error) {
-                    console.error('Error fetching update status:', error);
-                    update_status = null;
-                }
-                const config = await get_config();
-                gps_mode = config.gps_mode;
+                live = await get_live();
                 gps_data = await get_gps();
                 update_error = undefined;
                 loaded = true;
             } catch (error) {
-                if (error instanceof Error) {
-                    update_error = error.message;
-                } else {
-                    update_error = '';
-                }
+                update_error = error instanceof Error ? error.message : '';
             }
-        }, 1000);
+        }, 1000)
+    );
 
-        return () => clearInterval(interval);
+    // These rarely change.
+    $effect(() =>
+        poll(async () => {
+            config = await get_config();
+            await load_screen_settings();
+        }, 10_000)
+    );
+    $effect(() =>
+        poll(async () => {
+            update_status = await get_update_status().catch(() => null);
+        }, 60_000)
+    );
+
+    $effect(() => {
+        if (tab !== 'towers' && tab !== 'recordings') return;
+        return poll(async () => {
+            marks = await get_marks();
+            if (tab === 'towers') towers = await get_towers();
+        }, 5000);
     });
 </script>
 
-<LogView bind:shown={logview_shown} />
-<ConfigForm bind:shown={config_shown} />
-<div
-    class="p-4 xl:px-8 bg-rayhunter-blue drop-shadow-sm flex flex-row justify-between items-center"
->
-    <!-- https://www.w3.org/WAI/tutorials/images/decorative/ -->
-    <img src="/rayhunter_text.png" alt="" class="h-10 xl:h-12" />
-    <div class="flex flex-row gap-4">
-        <NavItem label="Logs" onclick={() => (logview_shown = true)}>
-            {#snippet icon()}
-                <svg
-                    class="w-6 h-6 text-white group-hover:text-gray-400"
-                    aria-hidden="true"
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="24"
-                    height="24"
-                    fill="currentColor"
-                    viewBox="0 0 24 24"
-                >
-                    <path
-                        d="M10 14H3"
-                        stroke="currentColor"
-                        stroke-width="1.5"
-                        stroke-linecap="round"
-                    />
-                    <path
-                        d="M10 18H3"
-                        stroke="currentColor"
-                        stroke-width="1.5"
-                        stroke-linecap="round"
-                    />
-                    <path
-                        d="M14 15L17.5 18L21 15"
-                        stroke="currentColor"
-                        stroke-width="1.5"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                    />
-                    <path
-                        d="M3 6L13.5 6M20 6L17.75 6"
-                        stroke="currentColor"
-                        stroke-width="1.5"
-                        stroke-linecap="round"
-                    />
-                    <path
-                        d="M20 10L9.5 10M3 10H5.25"
-                        stroke="currentColor"
-                        stroke-width="1.5"
-                        stroke-linecap="round"
-                    />
-                </svg>
-            {/snippet}
-        </NavItem>
-        <NavItem label="Config" onclick={() => (config_shown = true)}>
-            {#snippet icon()}
-                <svg
-                    class="w-5 h-5 text-white group-hover:text-gray-400"
-                    aria-hidden="true"
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="20"
-                    height="20"
-                    fill="currentColor"
-                    viewBox="0 0 16 16"
-                >
-                    <path
-                        d="M8 4.754a3.246 3.246 0 1 0 0 6.492 3.246 3.246 0 0 0 0-6.492M5.754 8a2.246 2.246 0 1 1 4.492 0 2.246 2.246 0 0 1-4.492 0"
-                    />
-                    <path
-                        d="M9.796 1.343c-.527-1.79-3.065-1.79-3.592 0l-.094.319a.873.873 0 0 1-1.255.52l-.292-.16c-1.64-.892-3.433.902-2.54 2.541l.159.292a.873.873 0 0 1-.52 1.255l-.319.094c-1.79.527-1.79 3.065 0 3.592l.319.094a.873.873 0 0 1 .52 1.255l-.16.292c-.892 1.64.901 3.434 2.541 2.54l.292-.159a.873.873 0 0 1 1.255.52l.094.319c.527 1.79 3.065 1.79 3.592 0l.094-.319a.873.873 0 0 1 1.255-.52l.292.16c1.64.893 3.434-.902 2.54-2.541l-.159-.292a.873.873 0 0 1 .52-1.255l.319-.094c1.79-.527 1.79-3.065 0-3.592l-.319-.094a.873.873 0 0 1-.52-1.255l.16-.292c.893-1.64-.902-3.433-2.541-2.54l-.292.159a.873.873 0 0 1-1.255-.52zm-2.633.283c.246-.835 1.428-.835 1.674 0l.094.319a1.873 1.873 0 0 0 2.693 1.115l.291-.16c.764-.415 1.6.42 1.184 1.185l-.159.292a1.873 1.873 0 0 0 1.116 2.692l.318.094c.835.246.835 1.428 0 1.674l-.319.094a1.873 1.873 0 0 0-1.115 2.693l.16.291c.415.764-.42 1.6-1.185 1.184l-.291-.159a1.873 1.873 0 0 0-2.693 1.116l-.094.318c-.246.835-1.428.835-1.674 0l-.094-.319a1.873 1.873 0 0 0-2.692-1.115l-.292.16c-.764.415-1.6-.42-1.184-1.185l.159-.291A1.873 1.873 0 0 0 1.945 8.93l-.319-.094c-.835-.246-.835-1.428 0-1.674l.319-.094A1.873 1.873 0 0 0 3.06 4.377l-.16-.292c-.415-.764.42-1.6 1.185-1.184l.292.159a1.873 1.873 0 0 0 2.692-1.115z"
-                    />
-                </svg>
-            {/snippet}
-        </NavItem>
-        <ThemeToggle />
-        <div class="w-px bg-white/30 self-stretch"></div>
-        <NavItem
-            label="Report Issue"
-            href="https://github.com/EFForg/rayhunter/issues"
-            target="_blank"
+<svelte:head><title>Rayhunter</title></svelte:head>
+<svelte:window onhashchange={read_tab} />
+
+{#snippet tab_links(style: string, active: string, inactive: string)}
+    {#each TABS as { id, label, icon } (id)}
+        <a
+            href="#{id}"
+            class="{style} {tab === id ? active : inactive}"
+            aria-current={tab === id ? 'page' : undefined}
         >
-            {#snippet icon()}
-                <svg
-                    class="w-6 h-6 text-white group-hover:text-gray-400"
-                    aria-hidden="true"
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="24"
-                    height="24"
-                    fill="currentColor"
-                    viewBox="0 0 24 24"
+            <svg
+                viewBox="0 0 24 24"
+                class="h-5 w-5"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"><path d={icon} /></svg
+            >
+            {label}
+        </a>
+    {/each}
+{/snippet}
+
+<LogView bind:shown={logview_shown} />
+
+<header class="bg-[#0d4a66] text-white">
+    <div class="mx-auto flex max-w-7xl items-center gap-4 px-4 py-2">
+        <img src="/rayhunter_text.png" alt="Rayhunter" class="h-9" />
+        <nav class="hidden gap-1 md:flex" aria-label="Pages">
+            {@render tab_links(
+                'flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold',
+                'bg-white/20',
+                'hover:bg-white/10'
+            )}
+        </nav>
+        <div class="ml-auto flex items-center gap-4 text-sm">
+            {#if loaded}
+                <span class="flex items-center gap-2">
+                    <span
+                        class="h-2.5 w-2.5 rounded-full {current_entry && update_error === undefined
+                            ? 'bg-[#53e06a]'
+                            : 'bg-warning'}"
+                    ></span>
+                    {#if update_error !== undefined}
+                        Offline
+                    {:else}
+                        {current_entry ? 'Recording' : 'Not recording'}
+                    {/if}
+                </span>
+            {/if}
+            {#if battery}
+                <span class="hidden sm:inline"
+                    >{battery.level}%{battery.is_plugged_in ? ', plugged in' : ''}</span
                 >
-                    <path
-                        fill-rule="evenodd"
-                        d="M12.006 2a9.847 9.847 0 0 0-6.484 2.44 10.32 10.32 0 0 0-3.393 6.17 10.48 10.48 0 0 0 1.317 6.955 10.045 10.045 0 0 0 5.4 4.418c.504.095.683-.223.683-.494 0-.245-.01-1.052-.014-1.908-2.78.62-3.366-1.21-3.366-1.21a2.711 2.711 0 0 0-1.11-1.5c-.907-.637.07-.621.07-.621.317.044.62.163.885.346.266.183.487.426.647.71.135.253.318.476.538.655a2.079 2.079 0 0 0 2.37.196c.045-.52.27-1.006.635-1.37-2.219-.259-4.554-1.138-4.554-5.07a4.022 4.022 0 0 1 1.031-2.75 3.77 3.77 0 0 1 .096-2.713s.839-.275 2.749 1.05a9.26 9.26 0 0 1 5.004 0c1.906-1.325 2.74-1.05 2.74-1.05.37.858.406 1.828.101 2.713a4.017 4.017 0 0 1 1.029 2.75c0 3.939-2.339 4.805-4.564 5.058a2.471 2.471 0 0 1 .679 1.897c0 1.372-.012 2.477-.012 2.814 0 .272.18.592.687.492a10.05 10.05 0 0 0 5.388-4.421 10.473 10.473 0 0 0 1.313-6.948 10.32 10.32 0 0 0-3.39-6.165A9.847 9.847 0 0 0 12.007 2Z"
-                        clip-rule="evenodd"
-                    />
-                </svg>
-            {/snippet}
-        </NavItem>
-        <NavItem label="Docs" href="https://efforg.github.io/rayhunter/" target="_blank">
-            {#snippet icon()}
-                <svg
-                    class="w-6 h-6 text-white group-hover:text-gray-400"
-                    aria-hidden="true"
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="24"
-                    height="24"
-                    fill="none"
-                    viewBox="0 0 24 24"
-                >
-                    <path
-                        stroke="currentColor"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        stroke-width="2"
-                        d="M5 19V4a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v13H7a2 2 0 0 0-2 2Zm0 0a2 2 0 0 0 2 2h12M9 3v14m7 0v4"
-                    />
-                </svg>
-            {/snippet}
-        </NavItem>
-        <NavItem label="Donate" href="https://eff.org/donate-rayhunter" target="_blank">
-            {#snippet icon()}
-                <svg
-                    class="w-6 h-6 text-white group-hover:text-gray-400"
-                    aria-hidden="true"
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="24"
-                    height="24"
-                    fill="currentColor"
-                    viewBox="0 0 24 24"
-                >
-                    <path
-                        d="m12.75 20.66 6.184-7.098c2.677-2.884 2.559-6.506.754-8.705-.898-1.095-2.206-1.816-3.72-1.855-1.293-.034-2.652.43-3.963 1.537-1.31-1.108-2.67-1.571-3.962-1.537-1.515.04-2.823.76-3.72 1.855-1.806 2.2-1.924 5.821.753 8.705l6.184 7.098.245.281a.75.75 0 0 0 1.09 0l.246-.281Z"
-                    />
-                </svg>
-            {/snippet}
-        </NavItem>
+            {/if}
+            <ThemeToggle />
+        </div>
     </div>
-</div>
-<div class="m-4 xl:mx-8 flex flex-col gap-4">
+</header>
+
+<main class="mx-auto flex max-w-7xl flex-col gap-4 p-4 pb-28 md:pb-8">
     {#if update_error !== undefined}
         <Alert
             severity="error"
@@ -245,54 +209,45 @@
     <ClockDriftAlert />
     <NoDiagMessagesAlert entry={current_entry} />
     <UpdateNotice status={update_status} />
-    {#if loaded}
-        <div class="flex flex-col lg:flex-row gap-4">
-            {#if current_entry}
-                <Card
-                    entry={current_entry}
-                    current={true}
-                    server_is_recording={!!current_entry}
-                    {manager}
-                />
-            {:else}
-                <Alert
-                    severity="error"
-                    title="WARNING: Not Running"
-                    class="flex-1 justify-between"
-                    titleClass="text-2xl mb-2 gap-2"
-                    iconClass="w-8 h-8"
+    {#if loaded && system_stats}
+        {#if !current_entry}
+            <Alert severity="error" title="Not recording">
+                <span>Rayhunter can't detect anything suspicious until you start recording.</span>
+            </Alert>
+        {/if}
+        {#if tab === 'live'}
+            <LiveTab
+                {live}
+                stats={system_stats}
+                {config}
+                {gps_data}
+                is_recording={!!current_entry}
+            />
+        {:else if tab === 'recordings'}
+            <RecordingsTab {entries} {current_entry} {manager} {marks} />
+        {:else if tab === 'towers'}
+            <TowersTab {towers} {marks} />
+        {/if}
+        <!-- stays, so that switching tabs doesn't lose changes -->
+        <ConfigForm shown={tab === 'settings'} />
+        {#if tab === 'settings'}
+            <div
+                class="mx-auto flex w-full max-w-3xl flex-wrap gap-x-6 gap-y-3 px-1 py-2 text-sm font-semibold"
+            >
+                <button
+                    class="text-blue-600 underline dark:text-blue-400"
+                    onclick={() => (logview_shown = true)}>Logs</button
                 >
-                    <span>
-                        Rayhunter is not currently running and will not detect abnormal behavior!
-                    </span>
-                    <div class="flex flex-row justify-end mt-2">
-                        <RecordingControls server_is_recording={!!current_entry} />
-                    </div>
-                </Alert>
-            {/if}
-            <SystemStatsTable stats={system_stats!} {gps_data} {gps_mode} />
-        </div>
-        <div class="flex flex-col gap-2">
-            <div class="flex flex-row gap-2">
-                <div class="text-xl flex-1">History</div>
-                <div class="flex flex-row items-center gap-2 px-3">
-                    <label
-                        for="filter_threshold"
-                        class="block text-md font-medium text-gray-700 dark:text-gray-300 mb-1"
+                {#each LINKS as { label, href } (href)}
+                    <a
+                        {href}
+                        target="_blank"
+                        rel="noreferrer noopener"
+                        class="text-blue-600 underline dark:text-blue-400">{label}</a
                     >
-                        Filter for Warnings
-                    </label>
-                    <input
-                        type="checkbox"
-                        id="filter_threshold"
-                        bind:checked={filter_threshold}
-                        class="h-4 w-4 text-rayhunter-blue focus:ring-rayhunter-blue border-gray-300 dark:border-gray-600 rounded-sm"
-                    />
-                </div>
+                {/each}
             </div>
-            <ManifestTable {entries} server_is_recording={!!current_entry} {manager} />
-        </div>
-        <DeleteAllButton />
+        {/if}
     {:else}
         <div class="flex flex-col justify-center items-center">
             <!-- https://www.w3.org/WAI/tutorials/images/decorative/ -->
@@ -300,4 +255,15 @@
             <p class="text-xl">Loading...</p>
         </div>
     {/if}
-</div>
+</main>
+
+<nav
+    class="fixed inset-x-0 bottom-0 z-20 flex border-t border-gray-200 bg-white pb-[env(safe-area-inset-bottom)] md:hidden dark:border-gray-800 dark:bg-gray-900"
+    aria-label="Pages"
+>
+    {@render tab_links(
+        'flex flex-1 flex-col items-center gap-1 py-2 text-xs font-semibold',
+        'text-blue-600 dark:text-blue-400',
+        'text-gray-500 dark:text-gray-400'
+    )}
+</nav>

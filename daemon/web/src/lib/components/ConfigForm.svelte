@@ -14,13 +14,14 @@
         type WifiStatus,
         type WifiNetwork,
     } from '../utils.svelte';
-    import Modal from './Modal.svelte';
+    import { poll } from '$lib/live';
+    import SettingsSection from './SettingsSection.svelte';
     import ExpandableInput from './ExpandableInput.svelte';
     import CheckboxField from './CheckboxField.svelte';
     import FormField from './FormField.svelte';
     import ScreenSettings from './ScreenSettings.svelte';
 
-    let { shown = $bindable() }: { shown: boolean } = $props();
+    let { shown }: { shown: boolean } = $props();
     let config = $state<Config | null>(null);
     let analyzers = $state<AnalyzerMetadata[]>([]);
 
@@ -32,11 +33,16 @@
     let testMessage = $state('');
     let testMessageType = $state<'success' | 'error' | null>(null);
     let wifiStatus = $state<WifiStatus | null>(null);
-    let wifiStatusTimer = $state<ReturnType<typeof setInterval> | null>(null);
     let scanning = $state(false);
     let scanResults = $state<WifiNetwork[]>([]);
     let dnsServersInput = $state('');
     let gpsMode = $derived(config?.gps_mode);
+
+    // The settings as they were loaded or last saved
+    let saved = $state('');
+    let saved_ui_level = $state<number | null>(null);
+    const current = () => JSON.stringify([config, dnsServersInput]);
+    let is_changed = $derived(config !== null && current() !== saved);
 
     async function load_config() {
         try {
@@ -48,9 +54,10 @@
                 }
             }
             dnsServersInput = config.dns_servers ? config.dns_servers.join(', ') : '';
+            saved = current();
+            saved_ui_level = config.ui_level;
             message = '';
             messageType = null;
-            poll_wifi_status();
         } catch (error) {
             message = `Failed to load config: ${error}`;
             messageType = 'error';
@@ -73,9 +80,11 @@
 
         try {
             saving = true;
+            message = '';
             await set_config(config);
-            message =
-                'Config saved successfully! Rayhunter is restarting now. Reload the page in a few seconds.';
+            saved = current();
+            saved_ui_level = config.ui_level;
+            message = 'Saved. Rayhunter is restarting, which takes a few seconds.';
             messageType = 'success';
         } catch (error) {
             message = `Failed to save config: ${error}`;
@@ -83,22 +92,6 @@
         } finally {
             saving = false;
         }
-    }
-
-    async function poll_wifi_status() {
-        if (wifiStatusTimer) clearInterval(wifiStatusTimer);
-        try {
-            wifiStatus = await get_wifi_status();
-        } catch {
-            wifiStatus = null;
-        }
-        wifiStatusTimer = setInterval(async () => {
-            try {
-                wifiStatus = await get_wifi_status();
-            } catch {
-                wifiStatus = null;
-            }
-        }, 5000);
     }
 
     let scanError = $state('');
@@ -144,35 +137,508 @@
         }
     }
 
+    let load_started = false;
     $effect(() => {
-        if (shown && !config) {
+        if (!shown) return;
+        if (!load_started) {
+            load_started = true;
             load_config();
         }
-        if (!shown && wifiStatusTimer) {
-            clearInterval(wifiStatusTimer);
-            wifiStatusTimer = null;
+        return poll(async () => {
+            wifiStatus = await get_wifi_status().catch(() => null);
+        }, 5000);
+    });
+
+    $effect(() => {
+        // a new change makes the last message old
+        if (is_changed && messageType === 'success') {
+            message = '';
+            messageType = null;
         }
-        return () => {
-            if (wifiStatusTimer) {
-                clearInterval(wifiStatusTimer);
-                wifiStatusTimer = null;
-            }
-        };
     });
 </script>
 
-<Modal bind:shown title="Configuration">
-    <div class="p-2">
-        {#if loading}
-            <div class="text-center py-4">Loading config...</div>
-        {:else if config}
-            <form
-                class="space-y-4"
-                onsubmit={(e) => {
-                    e.preventDefault();
-                    save_config();
-                }}
+<div class="mx-auto flex w-full max-w-3xl flex-col gap-3" hidden={!shown}>
+    {#if loading}
+        <p class="py-4 text-center">Loading settings…</p>
+    {:else if config}
+        {#if saved_ui_level === 5}
+            <SettingsSection
+                title="Screen"
+                about="Stealth, theme and what the pages do. Changes apply right away."
+                open
             >
+                <ScreenSettings {shown} />
+            </SettingsSection>
+        {/if}
+        <form
+            class="flex flex-col gap-3"
+            oninvalidcapture={(e) => {
+                // the browser can't point at a field in a closed section
+                (e.target as Element).closest('details')?.setAttribute('open', '');
+            }}
+            onsubmit={(e) => {
+                e.preventDefault();
+                save_config();
+            }}
+        >
+            <SettingsSection
+                title="Notifications"
+                about="Get told about warnings, a low battery and updates."
+            >
+                <CheckboxField
+                    id="auto_check_updates"
+                    label="Automatically check for software updates"
+                    bind:checked={config.auto_check_updates}
+                    help="When enabled, Rayhunter periodically checks GitHub for new releases and shows an update notice in the web UI."
+                />
+
+                <ExpandableInput
+                    bind:value={config.ntfy_url}
+                    checkboxId="ntfy_enabled"
+                    inputId="ntfy_url"
+                    label="Enable ntfy notifications"
+                    inputLabel="ntfy URL"
+                    inputPlaceholder="https://ntfy.sh/my-rayhunter"
+                    inputHelp="Test button below uses the saved configuration URL, not the input above"
+                >
+                    <div>
+                        <button
+                            type="button"
+                            onclick={send_test_notification}
+                            disabled={testingNotification}
+                            class="bg-rayhunter-blue hover:bg-rayhunter-dark-blue disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold py-2 px-4 rounded-md flex flex-row gap-1 items-center"
+                        >
+                            {#if testingNotification}
+                                <div
+                                    class="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"
+                                ></div>
+                                Sending...
+                            {:else}
+                                <svg
+                                    class="w-4 h-4"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    viewBox="0 0 24 24"
+                                >
+                                    <path
+                                        stroke-linecap="round"
+                                        stroke-linejoin="round"
+                                        stroke-width="2"
+                                        d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"
+                                    ></path>
+                                </svg>
+                                Send Test Notification
+                            {/if}
+                        </button>
+                        {#if testMessage}
+                            <div
+                                class="mt-2 p-2 rounded-sm text-sm {testMessageType === 'error'
+                                    ? 'bg-red-100 dark:bg-red-950 text-red-700 dark:text-red-300'
+                                    : 'bg-green-100 dark:bg-green-950 text-green-700 dark:text-green-300'}"
+                            >
+                                {testMessage}
+                            </div>
+                        {/if}
+                    </div>
+
+                    <div class="space-y-2">
+                        <div
+                            class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1"
+                        >
+                            Enabled Notification Types
+                        </div>
+                        <div class="flex items-center">
+                            <input
+                                type="checkbox"
+                                id="enable_warning_notifications"
+                                value="Warning"
+                                bind:group={config.enabled_notifications}
+                                class="h-4 w-4 text-rayhunter-blue focus:ring-rayhunter-blue border-gray-300 dark:border-gray-600 rounded-sm"
+                            />
+                            <label
+                                for="enable_warning_notifications"
+                                class="ml-2 block text-sm text-gray-700 dark:text-gray-300"
+                            >
+                                Warnings
+                            </label>
+                        </div>
+                        <div class="flex items-center">
+                            <input
+                                type="checkbox"
+                                id="enable_lowbattery_notifications"
+                                value="LowBattery"
+                                bind:group={config.enabled_notifications}
+                                class="h-4 w-4 text-rayhunter-blue focus:ring-rayhunter-blue border-gray-300 dark:border-gray-600 rounded-sm"
+                            />
+                            <label
+                                for="enable_lowbattery_notifications"
+                                class="ml-2 block text-sm text-gray-700 dark:text-gray-300"
+                            >
+                                Low Battery
+                            </label>
+                        </div>
+                        <div class="flex items-center">
+                            <input
+                                type="checkbox"
+                                id="enable_update_notifications"
+                                value={enabled_notifications.Update}
+                                bind:group={config.enabled_notifications}
+                                class="h-4 w-4 text-rayhunter-blue focus:ring-rayhunter-blue border-gray-300 dark:border-gray-600 rounded-sm"
+                            />
+                            <label
+                                for="enable_update_notifications"
+                                class="ml-2 block text-sm text-gray-700 dark:text-gray-300"
+                            >
+                                Software Updates
+                            </label>
+                        </div>
+                    </div>
+                </ExpandableInput>
+            </SettingsSection>
+            <SettingsSection
+                title="Storage"
+                about="When to stop recording or delete old recordings."
+            >
+                <FormField
+                    id="min_space_to_start_recording_mb"
+                    label="Minimum Space to Start Recording (MB)"
+                    help="Recording will not start if less than this amount of disk space is free"
+                >
+                    <input
+                        id="min_space_to_start_recording_mb"
+                        type="number"
+                        min="1"
+                        bind:value={config.min_space_to_start_recording_mb}
+                        class="form-control w-full"
+                    />
+                </FormField>
+
+                <FormField
+                    id="min_space_to_continue_recording_mb"
+                    label="Minimum Space to Continue Recording (MB)"
+                    help="Recording will stop automatically if disk space drops below this level"
+                >
+                    <input
+                        id="min_space_to_continue_recording_mb"
+                        type="number"
+                        min="1"
+                        bind:value={config.min_space_to_continue_recording_mb}
+                        class="form-control w-full"
+                    />
+                </FormField>
+
+                <CheckboxField
+                    id="delete_old_recordings"
+                    label="Delete the oldest recordings when storage runs low"
+                    bind:checked={
+                        () => (config?.delete_old_recordings_below_mb ?? 0) > 0,
+                        (checked) => {
+                            if (config) {
+                                config.delete_old_recordings_below_mb = checked ? 40 : 0;
+                            }
+                        }
+                    }
+                    help="Those with a warning or bookmark go last. Long recordings are split, so that there's always an old one to delete. Deleted recordings can't be restored."
+                />
+
+                {#if config.delete_old_recordings_below_mb > 0}
+                    <FormField
+                        id="delete_old_recordings_below_mb"
+                        label="Space to Keep Free (MB)"
+                        help="The oldest recordings are deleted if less than this is free"
+                    >
+                        <input
+                            id="delete_old_recordings_below_mb"
+                            type="number"
+                            min="1"
+                            bind:value={config.delete_old_recordings_below_mb}
+                            class="form-control w-full"
+                        />
+                    </FormField>
+                {/if}
+            </SettingsSection>
+            {#if config.device === 'orbic' || config.device === 'moxee' || config.device === 'tmobile' || config.device === 'wingtech'}
+                <SettingsSection title="Wi-Fi" about="Connect the device to your own network.">
+                    <p class="text-xs text-gray-500 dark:text-gray-400">
+                        Connect the device to an existing WiFi network for internet access (e.g.
+                        notifications, remote access). The hotspot AP stays running alongside WiFi
+                        client mode.
+                    </p>
+
+                    <CheckboxField
+                        id="wifi_enabled"
+                        label="Enable WiFi"
+                        bind:checked={config.wifi_enabled}
+                        help="Unchecking stops WiFi without clearing saved credentials."
+                    />
+
+                    {#if wifiStatus && config.wifi_enabled}
+                        {#if wifiStatus.state === 'connected'}
+                            <p class="text-xs text-green-600 dark:text-green-400">
+                                Connected to "{wifiStatus.ssid}" ({wifiStatus.ip})
+                            </p>
+                        {:else if wifiStatus.state === 'connecting'}
+                            <p class="text-xs text-amber-600 dark:text-amber-400">Connecting...</p>
+                        {:else if wifiStatus.state === 'recovering'}
+                            <p class="text-xs text-amber-600 dark:text-amber-400">
+                                Recovering connection...
+                            </p>
+                        {:else if wifiStatus.state === 'dataPathDead'}
+                            <p class="text-xs text-amber-600 dark:text-amber-400">
+                                Data path stalled, attempting recovery...
+                            </p>
+                        {:else if wifiStatus.state === 'failed'}
+                            <p class="text-xs text-red-600 dark:text-red-400">
+                                Failed: {wifiStatus.error}
+                            </p>
+                        {/if}
+                    {/if}
+
+                    <FormField id="wifi_ssid" label="WiFi Network Name (SSID)">
+                        <div class="flex gap-2">
+                            <input
+                                id="wifi_ssid"
+                                type="text"
+                                bind:value={config.wifi_ssid}
+                                placeholder="MyWiFiNetwork"
+                                class="form-control flex-1"
+                            />
+                            <button
+                                type="button"
+                                onclick={do_scan}
+                                disabled={scanning}
+                                class="px-3 py-2 text-sm bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 disabled:opacity-50 border border-gray-300 dark:border-gray-600 rounded-md"
+                            >
+                                {scanning ? 'Scanning...' : 'Scan'}
+                            </button>
+                        </div>
+                    </FormField>
+
+                    {#if scanError}
+                        <p class="text-xs text-red-600 dark:text-red-400">{scanError}</p>
+                    {/if}
+
+                    {#if scanResults.length > 0}
+                        <div
+                            class="border border-gray-200 dark:border-gray-700 rounded-md max-h-40 overflow-y-auto divide-y divide-gray-200 dark:divide-gray-700"
+                        >
+                            {#each scanResults as network}
+                                <button
+                                    type="button"
+                                    class="w-full px-3 py-2 text-left text-sm hover:bg-gray-50 dark:hover:bg-gray-800 flex justify-between"
+                                    onclick={() => select_network(network)}
+                                >
+                                    <span>{network.ssid}</span>
+                                    <span class="text-gray-400 dark:text-gray-500"
+                                        >{network.signal_dbm} dBm &middot; {network.security}</span
+                                    >
+                                </button>
+                            {/each}
+                        </div>
+                    {/if}
+
+                    {#if config.wifi_ssid}
+                        <FormField id="wifi_security" label="Security Type">
+                            <select
+                                id="wifi_security"
+                                bind:value={config.wifi_security}
+                                class="form-control w-full"
+                            >
+                                <option value="wpa_psk">WPA2 (WPA-PSK)</option>
+                                <option value="sae">WPA3 (SAE)</option>
+                            </select>
+                        </FormField>
+                    {/if}
+
+                    <FormField
+                        id="wifi_password"
+                        label="WiFi Password"
+                        help="Changing the network requires re-entering the password."
+                    >
+                        <input
+                            id="wifi_password"
+                            type="password"
+                            bind:value={config.wifi_password}
+                            placeholder="Enter password"
+                            class="form-control w-full"
+                        />
+                    </FormField>
+
+                    {#if config.wifi_ssid}
+                        <FormField
+                            id="dns_servers"
+                            label="DNS Servers"
+                            help="Comma-separated. Used when WiFi is active. Defaults to 9.9.9.9, 149.112.112.112 (Quad9)."
+                        >
+                            <input
+                                id="dns_servers"
+                                type="text"
+                                bind:value={dnsServersInput}
+                                placeholder="9.9.9.9, 149.112.112.112"
+                                class="form-control w-full"
+                            />
+                        </FormField>
+                    {/if}
+                </SettingsSection>
+            {/if}
+            <SettingsSection title="Location" about="Record where each tower was used.">
+                <FormField id="gps_mode" label="GPS Mode">
+                    {#snippet help()}
+                        {#if gpsMode === GpsMode.Api}
+                            POST latitude and longitude to <code>/api/gps</code> from any device on
+                            the network. Timestamp is derived from packet capture timing. For the
+                            OwnTracks phone app, use HTTP mode and the URL
+                            <code>{location.origin}/api/gps/owntracks</code>.
+                        {:else if gpsMode === GpsMode.Fixed}
+                            GPS coordinates are fixed to the values below.
+                        {:else}
+                            GPS is disabled; no coordinates will be tracked.
+                        {/if}
+                    {/snippet}
+                    <select id="gps_mode" bind:value={config.gps_mode} class="form-control w-full">
+                        <option value={GpsMode.Disabled}>Disabled</option>
+                        <option value={GpsMode.Fixed}>Fixed coordinates</option>
+                        <option value={GpsMode.Api}>API endpoint</option>
+                    </select>
+                </FormField>
+                {#if config.gps_mode === GpsMode.Fixed}
+                    <FormField
+                        id="gps_fixed_latitude"
+                        label="Fixed Latitude"
+                        help="Decimal degrees, -90 to 90"
+                    >
+                        <input
+                            id="gps_fixed_latitude"
+                            type="number"
+                            min="-90"
+                            max="90"
+                            step="any"
+                            required
+                            bind:value={config.gps_fixed_latitude}
+                            placeholder="e.g. 37.7749"
+                            class="form-control w-full"
+                        />
+                    </FormField>
+                    <FormField
+                        id="gps_fixed_longitude"
+                        label="Fixed Longitude"
+                        help="Decimal degrees, -180 to 180"
+                    >
+                        <input
+                            id="gps_fixed_longitude"
+                            type="number"
+                            min="-180"
+                            max="180"
+                            step="any"
+                            required
+                            bind:value={config.gps_fixed_longitude}
+                            placeholder="e.g. -122.4194"
+                            class="form-control w-full"
+                        />
+                    </FormField>
+                {/if}
+            </SettingsSection>
+            <SettingsSection title="Detection" about="What counts as suspicious.">
+                <div class="space-y-3">
+                    {#each analyzers as analyzer (analyzer.key)}
+                        <CheckboxField
+                            id={analyzer.key}
+                            label={analyzer.name}
+                            help={analyzer.description}
+                            bind:checked={config.analyzers[analyzer.key]}
+                        />
+                    {/each}
+                </div>
+            </SettingsSection>
+            <SettingsSection title="Uploads" about="Send finished recordings to a WebDAV server.">
+                <p class="text-xs text-gray-500 dark:text-gray-400">
+                    Once a recording has been closed for at least the configured age, both the .qmdl
+                    and .ndjson files are uploaded in the background to the WebDAV server.
+                </p>
+
+                <ExpandableInput
+                    bind:value={config.webdav.url}
+                    checkboxId="webdav_enabled"
+                    inputId="webdav_url"
+                    label="Enable WebDAV upload"
+                    inputLabel="Server URL"
+                    inputPlaceholder="https://dav.example.com/rayhunter/"
+                    inputHelp="Files are uploaded via HTTP PUT under this base URL. No folders are created, and folders in this base URL are assumed to exist already."
+                >
+                    <FormField
+                        id="webdav_username"
+                        label="Username"
+                        help="Optional. Leave blank for unauthenticated uploads."
+                    >
+                        <input
+                            id="webdav_username"
+                            type="text"
+                            bind:value={config.webdav.username}
+                            class="form-control w-full"
+                        />
+                    </FormField>
+
+                    <FormField
+                        id="webdav_password"
+                        label="Password"
+                        help="A password without a username will be rejected and the request will be sent unauthenticated."
+                    >
+                        <input
+                            id="webdav_password"
+                            type="password"
+                            bind:value={config.webdav.password}
+                            class="form-control w-full"
+                        />
+                    </FormField>
+
+                    <FormField id="webdav_upload_timeout_secs" label="Upload Timeout (seconds)">
+                        <input
+                            id="webdav_upload_timeout_secs"
+                            type="number"
+                            min="1"
+                            bind:value={config.webdav.upload_timeout_secs}
+                            class="form-control w-full"
+                        />
+                    </FormField>
+
+                    <FormField
+                        id="webdav_poll_interval_secs"
+                        label="Poll Interval (seconds)"
+                        help="How often the worker checks for new entries to upload."
+                    >
+                        <input
+                            id="webdav_poll_interval_secs"
+                            type="number"
+                            min="1"
+                            bind:value={config.webdav.poll_interval_secs}
+                            class="form-control w-full"
+                        />
+                    </FormField>
+
+                    <FormField
+                        id="webdav_min_age_secs"
+                        label="Minimum Age Before Upload (seconds)"
+                        help="How long a recording must be closed before it becomes eligible for upload."
+                    >
+                        <input
+                            id="webdav_min_age_secs"
+                            type="number"
+                            min="0"
+                            bind:value={config.webdav.min_age_secs}
+                            class="form-control w-full"
+                        />
+                    </FormField>
+
+                    <CheckboxField
+                        id="webdav_delete_on_upload"
+                        label="Delete on successful upload"
+                        bind:checked={config.webdav.delete_on_upload}
+                        help="When enabled, the local files are removed after a successful upload. Otherwise the manifest is just marked as uploaded."
+                    />
+                </ExpandableInput>
+            </SettingsSection>
+            <SettingsSection title="Device" about="What it shows, its buttons and its clock.">
                 <FormField
                     id="ui_level"
                     label="Device UI Level"
@@ -188,10 +654,6 @@
                     </select>
                 </FormField>
 
-                {#if config.ui_level === 5}
-                    <ScreenSettings />
-                {/if}
-
                 <FormField id="key_input_mode" label="Device Input Mode">
                     <select
                         id="key_input_mode"
@@ -203,14 +665,11 @@
                     </select>
                 </FormField>
 
-                <div class="space-y-3">
-                    <CheckboxField
-                        id="colorblind_mode"
-                        label="Colorblind Mode"
-                        bind:checked={config.colorblind_mode}
-                    />
-                </div>
-
+                <CheckboxField
+                    id="colorblind_mode"
+                    label="Colorblind Mode"
+                    bind:checked={config.colorblind_mode}
+                />
                 <FormField
                     id="clock_sync_mode"
                     label="Clock Sync"
@@ -228,532 +687,61 @@
                         <option value={ClockSyncMode.Prompt}>Prompt (ask before syncing)</option>
                     </select>
                 </FormField>
+            </SettingsSection>
 
-                <div class="border-t border-gray-200 dark:border-gray-700 pt-4 mt-6 space-y-3">
-                    <h3 class="text-lg font-semibold text-gray-800 dark:text-gray-200 mb-4">
-                        Notification Settings
-                    </h3>
-
-                    <CheckboxField
-                        id="auto_check_updates"
-                        label="Automatically check for software updates"
-                        bind:checked={config.auto_check_updates}
-                        help="When enabled, Rayhunter periodically checks GitHub for new releases and shows an update notice in the web UI."
-                    />
-
-                    <ExpandableInput
-                        bind:value={config.ntfy_url}
-                        checkboxId="ntfy_enabled"
-                        inputId="ntfy_url"
-                        label="Enable ntfy notifications"
-                        inputLabel="ntfy URL"
-                        inputPlaceholder="https://ntfy.sh/my-rayhunter"
-                        inputHelp="Test button below uses the saved configuration URL, not the input above"
-                    >
-                        <div>
-                            <button
-                                type="button"
-                                onclick={send_test_notification}
-                                disabled={testingNotification}
-                                class="bg-rayhunter-blue hover:bg-rayhunter-dark-blue disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold py-2 px-4 rounded-md flex flex-row gap-1 items-center"
-                            >
-                                {#if testingNotification}
-                                    <div
-                                        class="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"
-                                    ></div>
-                                    Sending...
-                                {:else}
-                                    <svg
-                                        class="w-4 h-4"
-                                        fill="none"
-                                        stroke="currentColor"
-                                        viewBox="0 0 24 24"
-                                    >
-                                        <path
-                                            stroke-linecap="round"
-                                            stroke-linejoin="round"
-                                            stroke-width="2"
-                                            d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"
-                                        ></path>
-                                    </svg>
-                                    Send Test Notification
-                                {/if}
-                            </button>
-                            {#if testMessage}
-                                <div
-                                    class="mt-2 p-2 rounded-sm text-sm {testMessageType === 'error'
-                                        ? 'bg-red-100 dark:bg-red-950 text-red-700 dark:text-red-300'
-                                        : 'bg-green-100 dark:bg-green-950 text-green-700 dark:text-green-300'}"
-                                >
-                                    {testMessage}
-                                </div>
-                            {/if}
-                        </div>
-
-                        <div class="space-y-2">
-                            <div
-                                class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1"
-                            >
-                                Enabled Notification Types
-                            </div>
-                            <div class="flex items-center">
-                                <input
-                                    type="checkbox"
-                                    id="enable_warning_notifications"
-                                    value="Warning"
-                                    bind:group={config.enabled_notifications}
-                                    class="h-4 w-4 text-rayhunter-blue focus:ring-rayhunter-blue border-gray-300 dark:border-gray-600 rounded-sm"
-                                />
-                                <label
-                                    for="enable_warning_notifications"
-                                    class="ml-2 block text-sm text-gray-700 dark:text-gray-300"
-                                >
-                                    Warnings
-                                </label>
-                            </div>
-                            <div class="flex items-center">
-                                <input
-                                    type="checkbox"
-                                    id="enable_lowbattery_notifications"
-                                    value="LowBattery"
-                                    bind:group={config.enabled_notifications}
-                                    class="h-4 w-4 text-rayhunter-blue focus:ring-rayhunter-blue border-gray-300 dark:border-gray-600 rounded-sm"
-                                />
-                                <label
-                                    for="enable_lowbattery_notifications"
-                                    class="ml-2 block text-sm text-gray-700 dark:text-gray-300"
-                                >
-                                    Low Battery
-                                </label>
-                            </div>
-                            <div class="flex items-center">
-                                <input
-                                    type="checkbox"
-                                    id="enable_update_notifications"
-                                    value={enabled_notifications.Update}
-                                    bind:group={config.enabled_notifications}
-                                    class="h-4 w-4 text-rayhunter-blue focus:ring-rayhunter-blue border-gray-300 dark:border-gray-600 rounded-sm"
-                                />
-                                <label
-                                    for="enable_update_notifications"
-                                    class="ml-2 block text-sm text-gray-700 dark:text-gray-300"
-                                >
-                                    Software Updates
-                                </label>
-                            </div>
-                        </div>
-                    </ExpandableInput>
-                </div>
-
-                <div class="border-t border-gray-200 dark:border-gray-700 pt-4 mt-6 space-y-3">
-                    <h3 class="text-lg font-semibold text-gray-800 dark:text-gray-200 mb-4">
-                        Storage Management
-                    </h3>
-
-                    <FormField
-                        id="min_space_to_start_recording_mb"
-                        label="Minimum Space to Start Recording (MB)"
-                        help="Recording will not start if less than this amount of disk space is free"
-                    >
-                        <input
-                            id="min_space_to_start_recording_mb"
-                            type="number"
-                            min="1"
-                            bind:value={config.min_space_to_start_recording_mb}
-                            class="form-control w-full"
-                        />
-                    </FormField>
-
-                    <FormField
-                        id="min_space_to_continue_recording_mb"
-                        label="Minimum Space to Continue Recording (MB)"
-                        help="Recording will stop automatically if disk space drops below this level"
-                    >
-                        <input
-                            id="min_space_to_continue_recording_mb"
-                            type="number"
-                            min="1"
-                            bind:value={config.min_space_to_continue_recording_mb}
-                            class="form-control w-full"
-                        />
-                    </FormField>
-
-                    <CheckboxField
-                        id="delete_old_recordings"
-                        label="Delete the oldest recordings when storage runs low"
-                        bind:checked={
-                            () => (config?.delete_old_recordings_below_mb ?? 0) > 0,
-                            (checked) => {
-                                if (config) {
-                                    config.delete_old_recordings_below_mb = checked ? 40 : 0;
-                                }
-                            }
-                        }
-                        help="Those with a warning or bookmark go last. Long recordings are split, so that there's always an old one to delete. Deleted recordings can't be restored."
-                    />
-
-                    {#if config.delete_old_recordings_below_mb > 0}
-                        <FormField
-                            id="delete_old_recordings_below_mb"
-                            label="Space to Keep Free (MB)"
-                            help="The oldest recordings are deleted if less than this is free"
-                        >
-                            <input
-                                id="delete_old_recordings_below_mb"
-                                type="number"
-                                min="1"
-                                bind:value={config.delete_old_recordings_below_mb}
-                                class="form-control w-full"
-                            />
-                        </FormField>
-                    {/if}
-                </div>
-
-                <div class="border-t border-gray-200 dark:border-gray-700 pt-4 mt-6 space-y-3">
-                    <h3 class="text-lg font-semibold text-gray-800 dark:text-gray-200 mb-4">
-                        WebDAV Upload
-                    </h3>
-                    <p class="text-xs text-gray-500 dark:text-gray-400">
-                        Once a recording has been closed for at least the configured age, both the
-                        .qmdl and .ndjson files are uploaded in the background to the WebDAV server.
-                    </p>
-
-                    <ExpandableInput
-                        bind:value={config.webdav.url}
-                        checkboxId="webdav_enabled"
-                        inputId="webdav_url"
-                        label="Enable WebDAV upload"
-                        inputLabel="Server URL"
-                        inputPlaceholder="https://dav.example.com/rayhunter/"
-                        inputHelp="Files are uploaded via HTTP PUT under this base URL. No folders are created, and folders in this base URL are assumed to exist already."
-                    >
-                        <FormField
-                            id="webdav_username"
-                            label="Username"
-                            help="Optional. Leave blank for unauthenticated uploads."
-                        >
-                            <input
-                                id="webdav_username"
-                                type="text"
-                                bind:value={config.webdav.username}
-                                class="form-control w-full"
-                            />
-                        </FormField>
-
-                        <FormField
-                            id="webdav_password"
-                            label="Password"
-                            help="A password without a username will be rejected and the request will be sent unauthenticated."
-                        >
-                            <input
-                                id="webdav_password"
-                                type="password"
-                                bind:value={config.webdav.password}
-                                class="form-control w-full"
-                            />
-                        </FormField>
-
-                        <FormField id="webdav_upload_timeout_secs" label="Upload Timeout (seconds)">
-                            <input
-                                id="webdav_upload_timeout_secs"
-                                type="number"
-                                min="1"
-                                bind:value={config.webdav.upload_timeout_secs}
-                                class="form-control w-full"
-                            />
-                        </FormField>
-
-                        <FormField
-                            id="webdav_poll_interval_secs"
-                            label="Poll Interval (seconds)"
-                            help="How often the worker checks for new entries to upload."
-                        >
-                            <input
-                                id="webdav_poll_interval_secs"
-                                type="number"
-                                min="1"
-                                bind:value={config.webdav.poll_interval_secs}
-                                class="form-control w-full"
-                            />
-                        </FormField>
-
-                        <FormField
-                            id="webdav_min_age_secs"
-                            label="Minimum Age Before Upload (seconds)"
-                            help="How long a recording must be closed before it becomes eligible for upload."
-                        >
-                            <input
-                                id="webdav_min_age_secs"
-                                type="number"
-                                min="0"
-                                bind:value={config.webdav.min_age_secs}
-                                class="form-control w-full"
-                            />
-                        </FormField>
-
-                        <CheckboxField
-                            id="webdav_delete_on_upload"
-                            label="Delete on successful upload"
-                            bind:checked={config.webdav.delete_on_upload}
-                            help="When enabled, the local files are removed after a successful upload. Otherwise the manifest is just marked as uploaded."
-                        />
-                    </ExpandableInput>
-                </div>
-
-                {#if config.device === 'orbic' || config.device === 'moxee' || config.device === 'tmobile' || config.device === 'wingtech'}
-                    <div class="border-t border-gray-200 dark:border-gray-700 pt-4 mt-6 space-y-3">
-                        <h3 class="text-lg font-semibold text-gray-800 dark:text-gray-200 mb-4">
-                            WiFi Client Mode
-                        </h3>
-                        <p class="text-xs text-gray-500 dark:text-gray-400">
-                            Connect the device to an existing WiFi network for internet access (e.g.
-                            notifications, remote access). The hotspot AP stays running alongside
-                            WiFi client mode.
-                        </p>
-
-                        <CheckboxField
-                            id="wifi_enabled"
-                            label="Enable WiFi"
-                            bind:checked={config.wifi_enabled}
-                            help="Unchecking stops WiFi without clearing saved credentials."
-                        />
-
-                        {#if wifiStatus && config.wifi_enabled}
-                            {#if wifiStatus.state === 'connected'}
-                                <p class="text-xs text-green-600 dark:text-green-400">
-                                    Connected to "{wifiStatus.ssid}" ({wifiStatus.ip})
-                                </p>
-                            {:else if wifiStatus.state === 'connecting'}
-                                <p class="text-xs text-amber-600 dark:text-amber-400">
-                                    Connecting...
-                                </p>
-                            {:else if wifiStatus.state === 'recovering'}
-                                <p class="text-xs text-amber-600 dark:text-amber-400">
-                                    Recovering connection...
-                                </p>
-                            {:else if wifiStatus.state === 'dataPathDead'}
-                                <p class="text-xs text-amber-600 dark:text-amber-400">
-                                    Data path stalled, attempting recovery...
-                                </p>
-                            {:else if wifiStatus.state === 'failed'}
-                                <p class="text-xs text-red-600 dark:text-red-400">
-                                    Failed: {wifiStatus.error}
-                                </p>
-                            {/if}
-                        {/if}
-
-                        <FormField id="wifi_ssid" label="WiFi Network Name (SSID)">
-                            <div class="flex gap-2">
-                                <input
-                                    id="wifi_ssid"
-                                    type="text"
-                                    bind:value={config.wifi_ssid}
-                                    placeholder="MyWiFiNetwork"
-                                    class="form-control flex-1"
-                                />
-                                <button
-                                    type="button"
-                                    onclick={do_scan}
-                                    disabled={scanning}
-                                    class="px-3 py-2 text-sm bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 disabled:opacity-50 border border-gray-300 dark:border-gray-600 rounded-md"
-                                >
-                                    {scanning ? 'Scanning...' : 'Scan'}
-                                </button>
-                            </div>
-                        </FormField>
-
-                        {#if scanError}
-                            <p class="text-xs text-red-600 dark:text-red-400">{scanError}</p>
-                        {/if}
-
-                        {#if scanResults.length > 0}
-                            <div
-                                class="border border-gray-200 dark:border-gray-700 rounded-md max-h-40 overflow-y-auto divide-y divide-gray-200 dark:divide-gray-700"
-                            >
-                                {#each scanResults as network}
-                                    <button
-                                        type="button"
-                                        class="w-full px-3 py-2 text-left text-sm hover:bg-gray-50 dark:hover:bg-gray-800 flex justify-between"
-                                        onclick={() => select_network(network)}
-                                    >
-                                        <span>{network.ssid}</span>
-                                        <span class="text-gray-400 dark:text-gray-500"
-                                            >{network.signal_dbm} dBm &middot; {network.security}</span
-                                        >
-                                    </button>
-                                {/each}
-                            </div>
-                        {/if}
-
-                        {#if config.wifi_ssid}
-                            <FormField id="wifi_security" label="Security Type">
-                                <select
-                                    id="wifi_security"
-                                    bind:value={config.wifi_security}
-                                    class="form-control w-full"
-                                >
-                                    <option value="wpa_psk">WPA2 (WPA-PSK)</option>
-                                    <option value="sae">WPA3 (SAE)</option>
-                                </select>
-                            </FormField>
-                        {/if}
-
-                        <FormField
-                            id="wifi_password"
-                            label="WiFi Password"
-                            help="Changing the network requires re-entering the password."
-                        >
-                            <input
-                                id="wifi_password"
-                                type="password"
-                                bind:value={config.wifi_password}
-                                placeholder="Enter password"
-                                class="form-control w-full"
-                            />
-                        </FormField>
-
-                        {#if config.wifi_ssid}
-                            <FormField
-                                id="dns_servers"
-                                label="DNS Servers"
-                                help="Comma-separated. Used when WiFi is active. Defaults to 9.9.9.9, 149.112.112.112 (Quad9)."
-                            >
-                                <input
-                                    id="dns_servers"
-                                    type="text"
-                                    bind:value={dnsServersInput}
-                                    placeholder="9.9.9.9, 149.112.112.112"
-                                    class="form-control w-full"
-                                />
-                            </FormField>
-                        {/if}
-                    </div>
-                {/if}
-
-                <div class="border-t border-gray-200 dark:border-gray-700 pt-4 mt-6">
-                    <h3 class="text-lg font-semibold text-gray-800 dark:text-gray-200 mb-4">
-                        Analyzer Heuristic Settings
-                    </h3>
-                    <div class="space-y-3">
-                        {#each analyzers as analyzer (analyzer.key)}
-                            <CheckboxField
-                                id={analyzer.key}
-                                label={analyzer.name}
-                                help={analyzer.description}
-                                bind:checked={config.analyzers[analyzer.key]}
-                            />
-                        {/each}
-                    </div>
-                </div>
-
-                <div class="border-t border-gray-200 dark:border-gray-700 pt-4 mt-6 space-y-3">
-                    <h3 class="text-lg font-semibold text-gray-800 dark:text-gray-200 mb-4">
-                        GPS Settings
-                    </h3>
-                    <FormField id="gps_mode" label="GPS Mode">
-                        {#snippet help()}
-                            {#if gpsMode === GpsMode.Api}
-                                POST latitude and longitude to <code>/api/gps</code> from any device
-                                on the network. Timestamp is derived from packet capture timing. For
-                                the OwnTracks phone app, use HTTP mode and the URL
-                                <code>{location.origin}/api/gps/owntracks</code>.
-                            {:else if gpsMode === GpsMode.Fixed}
-                                GPS coordinates are fixed to the values below.
-                            {:else}
-                                GPS is disabled; no coordinates will be tracked.
-                            {/if}
-                        {/snippet}
-                        <select
-                            id="gps_mode"
-                            bind:value={config.gps_mode}
-                            class="form-control w-full"
-                        >
-                            <option value={GpsMode.Disabled}>Disabled</option>
-                            <option value={GpsMode.Fixed}>Fixed coordinates</option>
-                            <option value={GpsMode.Api}>API endpoint</option>
-                        </select>
-                    </FormField>
-                    {#if config.gps_mode === GpsMode.Fixed}
-                        <FormField
-                            id="gps_fixed_latitude"
-                            label="Fixed Latitude"
-                            help="Decimal degrees, -90 to 90"
-                        >
-                            <input
-                                id="gps_fixed_latitude"
-                                type="number"
-                                min="-90"
-                                max="90"
-                                step="any"
-                                required
-                                bind:value={config.gps_fixed_latitude}
-                                placeholder="e.g. 37.7749"
-                                class="form-control w-full"
-                            />
-                        </FormField>
-                        <FormField
-                            id="gps_fixed_longitude"
-                            label="Fixed Longitude"
-                            help="Decimal degrees, -180 to 180"
-                        >
-                            <input
-                                id="gps_fixed_longitude"
-                                type="number"
-                                min="-180"
-                                max="180"
-                                step="any"
-                                required
-                                bind:value={config.gps_fixed_longitude}
-                                placeholder="e.g. -122.4194"
-                                class="form-control w-full"
-                            />
-                        </FormField>
-                    {/if}
-                </div>
-
-                <div class="flex gap-2 pt-4">
-                    <button
-                        type="submit"
-                        disabled={saving}
-                        class="bg-blue-500 hover:bg-blue-700 disabled:opacity-50 text-white font-bold py-2 px-4 rounded-md flex flex-row gap-1 items-center"
-                    >
-                        {#if saving}
-                            <div
-                                class="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"
-                            ></div>
-                            Saving...
-                        {:else}
-                            <svg
-                                class="w-4 h-4"
-                                fill="none"
-                                stroke="currentColor"
-                                viewBox="0 0 24 24"
-                            >
-                                <path
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    stroke-width="2"
-                                    d="M5 13l4 4L19 7"
-                                ></path>
-                            </svg>
-                            Apply and restart
-                        {/if}
-                    </button>
-                </div>
-            </form>
-            {#if message}
+            {#if is_changed || message}
                 <div
-                    class="mt-4 p-3 rounded-sm {messageType === 'error'
-                        ? 'bg-red-100 dark:bg-red-950 text-red-700 dark:text-red-300'
-                        : 'bg-green-100 dark:bg-green-950 text-green-700 dark:text-green-300'}"
+                    class="card sticky bottom-20 z-10 flex flex-wrap items-center justify-between gap-3 shadow-lg md:bottom-4"
                 >
-                    {message}
+                    {#if message}
+                        <p
+                            role="status"
+                            class={messageType === 'error' ? 'text-red-700 dark:text-red-300' : ''}
+                        >
+                            {message}
+                        </p>
+                    {:else}
+                        <p class="text-sm">Rayhunter restarts to apply your changes.</p>
+                    {/if}
+                    {#if is_changed}
+                        <button
+                            type="submit"
+                            disabled={saving}
+                            class="bg-blue-500 hover:bg-blue-700 disabled:opacity-50 text-white font-bold py-2 px-4 rounded-md flex flex-row gap-1 items-center"
+                        >
+                            {#if saving}
+                                <div
+                                    class="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"
+                                ></div>
+                                Saving...
+                            {:else}
+                                <svg
+                                    class="w-4 h-4"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    viewBox="0 0 24 24"
+                                >
+                                    <path
+                                        stroke-linecap="round"
+                                        stroke-linejoin="round"
+                                        stroke-width="2"
+                                        d="M5 13l4 4L19 7"
+                                    ></path>
+                                </svg>
+                                Apply and restart
+                            {/if}
+                        </button>
+                    {/if}
                 </div>
             {/if}
-        {:else}
-            <div class="text-center py-4 text-red-600 dark:text-red-400">
-                Failed to load configuration. Please try reloading the page.
-            </div>
-        {/if}
-    </div>
-</Modal>
+        </form>
+    {:else}
+        <div class="card flex flex-wrap items-center justify-between gap-3">
+            <p>{message || "Couldn't load the settings."}</p>
+            <button
+                class="font-semibold text-blue-600 underline dark:text-blue-400"
+                onclick={load_config}>Try again</button
+            >
+        </div>
+    {/if}
+</div>

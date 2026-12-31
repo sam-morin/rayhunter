@@ -103,6 +103,9 @@ pub struct Manifest {
 pub struct ManifestEntry {
     /// The name of the entry
     pub name: String,
+    /// What the user calls it
+    #[serde(default)]
+    pub title: Option<String>,
     /// The system time when recording began
     #[cfg_attr(feature = "apidocs", schema(value_type = String))]
     pub start_time: DateTime<Local>,
@@ -133,6 +136,7 @@ impl ManifestEntry {
         let metadata = RuntimeMetadata::new();
         ManifestEntry {
             name: format!("{}", now.timestamp()),
+            title: None,
             start_time: now,
             last_message_time: None,
             qmdl_size_bytes: 0,
@@ -262,6 +266,7 @@ impl RecordingStore {
             info!("successfully recovered QMDL entry {os_filename:?}!");
             manifest_entries.push(ManifestEntry {
                 name: stem.to_string(),
+                title: None,
                 compressed,
                 start_time: start_time.into(),
                 last_message_time: Some(last_message_time.into()),
@@ -483,6 +488,19 @@ impl RecordingStore {
         Ok(())
     }
 
+    /// Sets what the user calls an entry. Its files keep their names.
+    pub async fn set_title(
+        &mut self,
+        name: &str,
+        title: Option<String>,
+    ) -> Result<(), RecordingStoreError> {
+        let (index, _) = self
+            .entry_for_name(name)
+            .ok_or(RecordingStoreError::NoSuchEntryError)?;
+        self.manifest.entries[index].title = title;
+        self.write_manifest().await
+    }
+
     pub fn is_current_entry(&self, name: &str) -> bool {
         match self.current_entry {
             Some(idx) => match self.manifest.entries.get(idx) {
@@ -669,6 +687,33 @@ mod tests {
 
         let reloaded = RecordingStore::load(dir.path()).await.unwrap();
         assert_eq!(reloaded.manifest.entries[0].upload_time, Some(upload_time));
+    }
+
+    #[tokio::test]
+    async fn test_title_is_kept() {
+        let dir = make_temp_dir();
+        let mut store = RecordingStore::create(dir.path()).await.unwrap();
+        let _ = store.new_entry(GpsMode::Disabled).await.unwrap();
+        let name = store.manifest.entries[0].name.clone();
+        let title = Some("Trip \"home\" 🐋".to_string());
+        store.set_title(&name, title.clone()).await.unwrap();
+        store.update_current_entry_qmdl_size(5).await.unwrap();
+
+        let mut reloaded = RecordingStore::load(dir.path()).await.unwrap();
+        assert_eq!(reloaded.manifest.entries[0].title, title);
+        assert_eq!(reloaded.manifest.entries[0].name, name);
+        assert!(matches!(
+            reloaded.set_title("nope", None).await,
+            Err(RecordingStoreError::NoSuchEntryError)
+        ));
+
+        // a manifest from before there were titles
+        let path = dir.path().join("manifest.toml");
+        let old = std::fs::read_to_string(&path).unwrap();
+        let old: Vec<&str> = old.lines().filter(|l| !l.starts_with("title")).collect();
+        std::fs::write(&path, old.join("\n")).unwrap();
+        let reloaded = RecordingStore::load(dir.path()).await.unwrap();
+        assert_eq!(reloaded.manifest.entries[0].title, None);
     }
 
     #[tokio::test]

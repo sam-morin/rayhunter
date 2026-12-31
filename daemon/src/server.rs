@@ -35,10 +35,11 @@ use crate::display::DisplayState;
 use crate::display::journal::Mark;
 use crate::display::live::SharedLiveData;
 use crate::display::settings::{ScreenSettings, SettingsStore};
+use crate::display::web::{Live, Towers};
 use crate::gps::GpsData;
 use crate::notifications::DEFAULT_NOTIFICATION_TIMEOUT;
 use crate::pcap::{generate_pcap_data, load_gps_records_for_entry};
-use crate::qmdl_store::{FileKind, RecordingStore};
+use crate::qmdl_store::{FileKind, RecordingStore, RecordingStoreError};
 use crate::update::UpdateStatus;
 
 pub struct ServerState {
@@ -527,6 +528,88 @@ pub async fn scan_wifi(
     Ok(Json(networks))
 }
 
+const MAX_TITLE_LEN: usize = 80;
+
+#[derive(Deserialize)]
+#[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
+pub struct RecordingTitle {
+    /// Empty to remove it
+    pub title: String,
+}
+
+/// Makes it a single line without spaces around it, or nothing at all.
+fn clean_title(title: &str) -> Option<String> {
+    let title: String = title.chars().filter(|c| !c.is_control()).collect();
+    let title: String = title.trim().chars().take(MAX_TITLE_LEN).collect();
+    Some(title.trim_end().to_string()).filter(|title| !title.is_empty())
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    post,
+    path = "/api/recording-title/{name}",
+    tag = "Recordings",
+    request_body(content = RecordingTitle),
+    responses(
+        (status = StatusCode::OK, description = "Success"),
+        (status = StatusCode::NOT_FOUND, description = "No such recording"),
+        (status = StatusCode::INTERNAL_SERVER_ERROR, description = "Failed to save the title"),
+        (status = 422, description = "Failed to deserialize JSON body")
+    ),
+    params(
+        ("name" = String, Path, description = "Name of the recording")
+    ),
+    summary = "Rename a recording",
+    description = "Set what the recording {name} is called. Its files and {name} itself stay the same."
+))]
+pub async fn set_recording_title(
+    State(state): State<Arc<ServerState>>,
+    Path(name): Path<String>,
+    Json(body): Json<RecordingTitle>,
+) -> Result<(), (StatusCode, String)> {
+    let mut store = state.qmdl_store_lock.write().await;
+    let result = store.set_title(&name, clean_title(&body.title)).await;
+    result.map_err(|err| match err {
+        RecordingStoreError::NoSuchEntryError => (
+            StatusCode::NOT_FOUND,
+            format!("no recording with name {name}"),
+        ),
+        err => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("couldn't rename recording: {err}"),
+        ),
+    })
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    get,
+    path = "/api/live",
+    tag = "Statistics",
+    responses(
+        (status = StatusCode::OK, description = "Success, or null if the device's screen doesn't show pages", body = Option<Live>)
+    ),
+    summary = "Get what's going on right now",
+    description = "Show the suspicion score, the tower in use, its signal and what happened today."
+))]
+pub async fn get_live(State(state): State<Arc<ServerState>>) -> Json<Option<Live>> {
+    let live = state.live_data.as_ref();
+    Json(live.map(|live| Live::new(&live.lock(), std::time::Instant::now())))
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    get,
+    path = "/api/towers",
+    tag = "Statistics",
+    responses(
+        (status = StatusCode::OK, description = "Success", body = Towers)
+    ),
+    summary = "Get collected towers",
+    description = "List every tower that the device has used, and the times without a signal."
+))]
+pub async fn get_towers(State(state): State<Arc<ServerState>>) -> Json<Towers> {
+    let live = state.live_data.as_ref();
+    Json(live.map_or_else(Towers::default, |live| Towers::new(&live.lock())))
+}
+
 #[cfg_attr(feature = "apidocs", utoipa::path(
     get,
     path = "/api/marks",
@@ -739,6 +822,13 @@ mod tests {
                 ],
             }],
         }
+    }
+
+    #[test]
+    fn test_clean_title() {
+        assert_eq!(clean_title("  Trip\n home "), Some("Trip home".to_string()));
+        assert_eq!(clean_title(" \t "), None);
+        assert_eq!(clean_title(&"ü".repeat(100)), Some("ü".repeat(80)));
     }
 
     #[tokio::test]

@@ -3,15 +3,19 @@
         url,
         text,
         full_button = false,
+        file_name,
     }: {
         url: string;
         text: string;
         full_button?: boolean;
+        /** What to save it as, if not by the name it has on the device */
+        file_name?: string;
     } = $props();
 </script>
 
 <a
     href={url}
+    download={file_name || undefined}
     class="flex flex-row {full_button
         ? 'bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-2 sm:px-4 rounded-md'
         : 'text-blue-600 dark:text-blue-400 underline'}"

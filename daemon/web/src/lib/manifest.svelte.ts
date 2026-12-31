@@ -9,6 +9,7 @@ interface JsonManifest {
 
 interface JsonManifestEntry {
     name: string;
+    title: string | null;
     start_time: string;
     last_message_time: string;
     qmdl_size_bytes: number;
@@ -55,6 +56,8 @@ export class Manifest {
 
 export class ManifestEntry {
     public name = $state('');
+    /** What the user calls it */
+    public title = $state('');
     public start_time: Date;
     public last_message_time: Date | undefined = $state(undefined);
     public qmdl_size_bytes = $state(0);
@@ -67,6 +70,7 @@ export class ManifestEntry {
 
     constructor(json: JsonManifestEntry) {
         this.name = json.name;
+        this.title = json.title ?? '';
         this.qmdl_size_bytes = json.qmdl_size_bytes;
         this.start_time = new Date(json.start_time);
         if (json.last_message_time) {
@@ -97,6 +101,10 @@ export class ManifestEntry {
             return undefined;
         }
         return this.analysis_report.statistics.num_warnings;
+    }
+
+    get_title_url(): string {
+        return `/api/recording-title/${this.name}`;
     }
 
     get_pcap_url(): string {

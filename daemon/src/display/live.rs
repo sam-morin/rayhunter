@@ -145,6 +145,11 @@ impl LiveData {
         }
     }
 
+    /// How fast the current recording grows, once that's known
+    pub fn bytes_per_hour(&self) -> Option<f64> {
+        self.bytes_per_hour
+    }
+
     /// Bookmarks this moment.
     pub fn mark(&mut self, now: Instant) -> Mark {
         let ts_ms = match self.last_ts_ms {

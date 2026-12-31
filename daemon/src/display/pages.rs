@@ -241,7 +241,7 @@ fn severity_color(event_type: EventType) -> Rgb888 {
     }
 }
 
-fn carrier(plmn: &str) -> Option<&'static str> {
+pub fn carrier(plmn: &str) -> Option<&'static str> {
     Some(match plmn {
         "311480" | "310004" | "310012" | "311270" => "Verizon",
         "310410" | "310280" | "310380" => "AT&T",
@@ -254,7 +254,7 @@ fn carrier(plmn: &str) -> Option<&'static str> {
 
 /// LTE band and downlink frequency in MHz (3GPP TS 36.101, table 5.7.3-1), for
 /// the bands used in North America.
-fn band(earfcn: u32) -> Option<(u32, f32)> {
+pub fn band(earfcn: u32) -> Option<(u32, f32)> {
     // band, first channel, last channel, lowest frequency
     const BANDS: [(u32, u32, u32, f32); 17] = [
         (1, 0, 599, 2110.0),

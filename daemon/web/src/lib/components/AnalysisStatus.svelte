@@ -25,7 +25,8 @@
             } else if (entry.analysis_report.is_empty) {
                 return 'Empty';
             } else {
-                return `${entry.analysis_report.statistics.num_warnings} warnings`;
+                const count = entry.analysis_report.statistics.num_warnings;
+                return `${count} ${count === 1 ? 'warning' : 'warnings'}`;
             }
         } else {
             return 'Loading...';
@@ -50,7 +51,7 @@
     });
 </script>
 
-<button class="flex flex-row gap-1 lg:gap-2" disabled={!ready} {onclick}>
+<button class="flex flex-row gap-1 lg:gap-2" aria-expanded={analysis_visible} {onclick}>
     <span class="flex flex-row items-center gap-1">
         {#if entry.analysis_status === AnalysisStatus.Queued || entry.analysis_status === AnalysisStatus.Running || (entry.analysis_status === AnalysisStatus.Finished && entry.analysis_report === undefined)}
             <Spinner class="h-4 w-4 text-blue-600 dark:text-blue-400" />
