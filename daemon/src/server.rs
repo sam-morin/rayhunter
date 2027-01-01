@@ -119,8 +119,10 @@ pub async fn serve_static(
     State(_): State<Arc<ServerState>>,
     Path(path): Path<String>,
 ) -> impl IntoResponse {
-    let path = path.trim_start_matches('/');
+    static_file(path.trim_start_matches('/'))
+}
 
+fn static_file(path: &str) -> Response {
     match path {
         "rayhunter_orca_only.png" => (
             [(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))],
@@ -132,9 +134,16 @@ pub async fn serve_static(
             include_bytes!("../web/build/rayhunter_text.png"),
         )
             .into_response(),
-        "favicon.png" => (
+        // browsers also ask for this one without being told to
+        "favicon.png" | "favicon.ico" => (
             [(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))],
             include_bytes!("../web/build/favicon.png"),
+        )
+            .into_response(),
+        // iPhones try several names, with and without a size
+        path if path.starts_with("apple-touch-icon") && path.ends_with(".png") => (
+            [(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))],
+            include_bytes!("../web/build/apple-touch-icon.png"),
         )
             .into_response(),
         "index.html" => (
@@ -1021,6 +1030,23 @@ mod tests {
                 ],
             }],
         }
+    }
+
+    #[test]
+    fn test_icons() {
+        for path in [
+            "apple-touch-icon.png",
+            "apple-touch-icon-precomposed.png",
+            "apple-touch-icon-120x120.png",
+            "apple-touch-icon-120x120-precomposed.png",
+            "favicon.ico",
+            "favicon.png",
+        ] {
+            let response = static_file(path);
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(response.headers()[CONTENT_TYPE], "image/png", "{path}");
+        }
+        assert_eq!(static_file("other.png").status(), StatusCode::NOT_FOUND);
     }
 
     #[test]
