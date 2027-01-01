@@ -18,6 +18,7 @@ use crate::display::pages::{GRAPH_SPAN, Neighbor, ScreenData, Storage, Tower, Wa
 use crate::display::places::Places;
 use crate::display::score::{Sign, Signs};
 use crate::display::settings::ScreenSettings;
+use crate::display::traffic::Traffic;
 
 /// Time between points of the signal graph
 const SIGNAL_INTERVAL: Duration = Duration::from_secs(5);
@@ -49,6 +50,7 @@ pub struct LiveData {
     pub found_unusual_tower: bool,
     pub journal: Journal,
     pub places: Places,
+    pub traffic: Traffic,
     signs: Signs,
     /// Site and signal of the last reading
     last_serving: Option<(Instant, u32, f32)>,

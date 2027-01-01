@@ -45,9 +45,9 @@ use crate::place_scan::run_place_scan_worker;
 use crate::qmdl_store::RecordingStore;
 use crate::server::{
     ServerState, add_mark, debug_set_display_state, get_analyzers, get_config, get_live, get_marks,
-    get_qmdl, get_screen_settings, get_time, get_towers, get_wifi_status, get_zip, scan_wifi,
-    serve_static, set_config, set_recording_title, set_screen_settings, set_time_offset,
-    test_notification,
+    get_qmdl, get_screen_settings, get_time, get_towers, get_traffic, get_traffic_details,
+    get_wifi_status, get_zip, scan_wifi, serve_static, set_config, set_recording_title,
+    set_screen_settings, set_time_offset, test_notification,
 };
 use crate::stats::{get_qmdl_manifest, get_system_stats, get_update_status};
 use crate::update::{UpdateStatus, run_update_check_worker};
@@ -102,6 +102,8 @@ fn get_router() -> AppRouter {
         .route("/api/screen-settings", post(set_screen_settings))
         .route("/api/recording-title/{name}", post(set_recording_title))
         .route("/api/live", get(get_live))
+        .route("/api/traffic", get(get_traffic))
+        .route("/api/traffic/{id}", get(get_traffic_details))
         .route("/api/towers", get(get_towers))
         .route("/api/marks", get(get_marks))
         .route("/api/marks", post(add_mark))

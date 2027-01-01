@@ -12,6 +12,7 @@ pub mod player;
 pub mod score;
 pub mod settings;
 mod text;
+pub mod traffic;
 pub mod web;
 
 pub mod headless;

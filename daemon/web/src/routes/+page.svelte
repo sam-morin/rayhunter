@@ -31,6 +31,7 @@
     import NoDiagMessagesAlert from '$lib/components/NoDiagMessagesAlert.svelte';
     import RecordingsTab from '$lib/components/RecordingsTab.svelte';
     import ThemeToggle from '$lib/components/ThemeToggle.svelte';
+    import TrafficTab from '$lib/components/TrafficTab.svelte';
     import TowersTab from '$lib/components/TowersTab.svelte';
     import UpdateNotice from '$lib/components/UpdateNotice.svelte';
 
@@ -38,6 +39,7 @@
     const TABS = [
         { id: 'live', label: 'Live', icon: 'M2 12h4l3-8 5 16 3-8h5' },
         { id: 'recordings', label: 'Recordings', icon: 'M4 6h16M4 12h16M4 18h10' },
+        { id: 'traffic', label: 'Traffic', icon: 'M7 20V4M3 8l4-4 4 4M17 4v16M13 16l4 4 4-4' },
         {
             id: 'towers',
             label: 'Towers',
@@ -225,6 +227,8 @@
             />
         {:else if tab === 'recordings'}
             <RecordingsTab {entries} {current_entry} {manager} {marks} />
+        {:else if tab === 'traffic'}
+            <TrafficTab is_recording={!!current_entry} has_pages={live !== null} />
         {:else if tab === 'towers'}
             <TowersTab {towers} {marks} />
         {/if}

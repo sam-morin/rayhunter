@@ -4,8 +4,8 @@ use async_zip::ZipEntryBuilder;
 use async_zip::tokio::write::ZipFileWriter;
 use axum::Json;
 use axum::body::Body;
-use axum::extract::Path;
 use axum::extract::State;
+use axum::extract::{Path, Query};
 use axum::http::header::{self, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -35,6 +35,7 @@ use crate::display::DisplayState;
 use crate::display::journal::Mark;
 use crate::display::live::SharedLiveData;
 use crate::display::settings::{ScreenSettings, SettingsStore};
+use crate::display::traffic::{TrafficDetails, TrafficList};
 use crate::display::web::{Live, Towers};
 use crate::gps::GpsData;
 use crate::notifications::DEFAULT_NOTIFICATION_TIMEOUT;
@@ -526,6 +527,75 @@ pub async fn scan_wifi(
             )
         })?;
     Ok(Json(networks))
+}
+
+#[derive(Deserialize)]
+pub struct TrafficQuery {
+    /// Only messages with a higher ID
+    #[serde(default)]
+    after: u64,
+}
+
+fn decoding_failed(err: tokio::task::JoinError) -> (StatusCode, String) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("failed to decode: {err}"),
+    )
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    get,
+    path = "/api/traffic",
+    tag = "Statistics",
+    responses(
+        (status = StatusCode::OK, description = "Success", body = TrafficList),
+        (status = StatusCode::SERVICE_UNAVAILABLE, description = "The device's screen doesn't show pages")
+    ),
+    params(
+        ("after" = Option<u64>, Query, description = "Only list messages with a higher ID")
+    ),
+    summary = "Get the latest messages",
+    description = "List the latest messages between the device and towers, without any numbers that tell who somebody is."
+))]
+pub async fn get_traffic(
+    State(state): State<Arc<ServerState>>,
+    Query(query): Query<TrafficQuery>,
+) -> Result<Json<TrafficList>, (StatusCode, String)> {
+    let live = state.live_data.as_ref().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "traffic needs the UI level \"Pages\"".to_string(),
+    ))?;
+    let decode = live.lock().traffic.after(query.after);
+    let list = tokio::task::spawn_blocking(decode).await;
+    list.map(Json).map_err(decoding_failed)
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    get,
+    path = "/api/traffic/{id}",
+    tag = "Statistics",
+    responses(
+        (status = StatusCode::OK, description = "Success", body = TrafficDetails),
+        (status = StatusCode::NOT_FOUND, description = "No longer in memory")
+    ),
+    params(
+        ("id" = u64, Path, description = "ID of the message")
+    ),
+    summary = "Get all of a message",
+    description = "Show everything in a message, which can include the IMSI and similar numbers."
+))]
+pub async fn get_traffic_details(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<u64>,
+) -> Result<Json<TrafficDetails>, (StatusCode, String)> {
+    let live = state.live_data.as_ref();
+    let decode = live.and_then(|live| live.lock().traffic.details(id));
+    let decode = decode.ok_or((
+        StatusCode::NOT_FOUND,
+        "this message is no longer in memory".to_string(),
+    ))?;
+    let details = tokio::task::spawn_blocking(decode).await;
+    details.map(Json).map_err(decoding_failed)
 }
 
 const MAX_TITLE_LEN: usize = 80;

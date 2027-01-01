@@ -50,19 +50,26 @@ impl AnalysisWriter {
     }
 
     // Runs the analysis harness on the given container, serializing the results
-    // to the analysis file, returning the warnings that were detected
+    // to the analysis file, returning the warnings that were detected and the
+    // index of the message that caused each
     pub async fn analyze_container(
         &mut self,
         container: MessagesContainer,
-    ) -> Result<Vec<Event>, std::io::Error> {
+    ) -> Result<Vec<(usize, Event)>, std::io::Error> {
         let mut warnings = vec![];
 
-        for row in self.harness.analyze_qmdl_messages(container) {
+        for (index, row) in self
+            .harness
+            .analyze_qmdl_messages(container)
+            .into_iter()
+            .enumerate()
+        {
             if !row.is_empty() {
                 self.write(&row).await?;
             }
             let events = row.events.into_iter().flatten();
-            warnings.extend(events.filter(|e| e.event_type > EventType::Informational));
+            let events = events.filter(|e| e.event_type > EventType::Informational);
+            warnings.extend(events.map(|event| (index, event)));
         }
         Ok(warnings)
     }

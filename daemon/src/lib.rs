@@ -55,6 +55,8 @@ use utoipa::OpenApi;
         server::set_config,
         server::set_recording_title,
         server::get_live,
+        server::get_traffic,
+        server::get_traffic_details,
         server::get_towers,
         server::get_marks,
         server::add_mark,
