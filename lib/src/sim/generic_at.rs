@@ -2,17 +2,16 @@
 //! command interface.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::time::{Duration, Instant};
 
 use log::debug;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_serial::SerialPortBuilderExt;
+use tokio::sync::{Mutex, oneshot};
 
 use crate::plmn::{PACKED_BCD_LEN, decode_packed_bcd};
-use crate::sim::SimError;
-
-/// Required to open the port. Unverified whether SMD honours it at all.
-const BAUD_RATE: u32 = 115_200;
+use crate::sim::{ServingCell, SimError};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -60,6 +59,68 @@ pub async fn get_home_plmn(port: &str) -> Result<BTreeSet<String>, SimError> {
     Ok(plmns)
 }
 
+/// Ask for the registration status with the location, 3GPP TS 27.007 §10.1.22.
+/// `2` adds the tracking area and cell to the answer. It would also report each
+/// change unasked, so it's turned off again at once.
+const READ_REGISTRATION: &str = "AT+CEREG=2;+CEREG?;+CEREG=0";
+
+/// Ask for the network, 3GPP TS 27.007 §7.3. `3` only sets the format: first to
+/// numbers, then back to the default of long names.
+const READ_OPERATOR: &str = "AT+COPS=3,2;+COPS?;+COPS=3,0";
+
+/// `<AcT>` of E-UTRAN in both answers
+const ACT_LTE: &str = "7";
+
+pub async fn get_serving_cell(port: &str) -> Result<ServingCell, SimError> {
+    let plmn = parse_operator(&send_at_command(port, READ_OPERATOR).await?)?;
+    let (tac, cell) = parse_registration(&send_at_command(port, READ_REGISTRATION).await?)?;
+    Ok(ServingCell { plmn, tac, cell })
+}
+
+/// The fields of the answer that starts with this, without quotes
+fn answer_fields<'a>(response: &'a str, start: &str) -> Result<Vec<&'a str>, SimError> {
+    response
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(start))
+        .map(|fields| fields.split(',').map(|f| f.trim().trim_matches('"')))
+        .map(|fields| fields.collect())
+        .next()
+        .ok_or_else(|| SimError::AtCommandError(format!("no {start} in the response")))
+}
+
+/// Parse `+COPS: <mode>,<format>,<oper>,<AcT>`, where a numeric `<oper>` is the
+/// MCC followed by the MNC.
+fn parse_operator(response: &str) -> Result<String, SimError> {
+    let fields = answer_fields(response, "+COPS:")?;
+    match fields[..] {
+        [_, "2", operator, ACT_LTE, ..]
+            if matches!(operator.len(), 5 | 6) && operator.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            Ok(format!("{}-{}", &operator[..3], &operator[3..]))
+        }
+        _ => Err(SimError::AtCommandError(
+            "not on an LTE network".to_string(),
+        )),
+    }
+}
+
+/// Parse `+CEREG: <n>,<stat>,<tac>,<ci>,<AcT>`, where `<tac>` and `<ci>` are
+/// hexadecimal. The Orbic has another field before `<ci>`, as older versions of
+/// the standard did.
+fn parse_registration(response: &str) -> Result<(u32, u32), SimError> {
+    let fields = answer_fields(response, "+CEREG:")?;
+    // registered at home, or roaming
+    if let ["2", "1" | "5", tac, cell, ACT_LTE] | ["2", "1" | "5", tac, _, cell, ACT_LTE] =
+        fields[..]
+        && let (Ok(tac), Ok(cell)) = (u32::from_str_radix(tac, 16), u32::from_str_radix(cell, 16))
+        && tac <= 0xffff
+        && cell <= 0x0fff_ffff
+    {
+        return Ok((tac, cell));
+    }
+    Err(SimError::AtCommandError("not registered".to_string()))
+}
+
 /// Table 10.7 ("Status byte coding - normal processing") of ETSI TS 102 221
 /// V18.3.0 §10.2.1.1 lists exactly three normal endings, and this matches them:
 /// <https://www.etsi.org/deliver/etsi_ts/102200_102299/102221/18.03.00_60/ts_102221v180300p.pdf>
@@ -74,31 +135,107 @@ fn is_normal_ending(sw1: u8, sw2: u8) -> bool {
 /// and detects it instead:
 /// <https://github.com/osmocom/pysim/blob/25e43e1540144be9026a2733bc3a4271b8fa7d25/pySim/transport/modem_atcmd.py#L108-L124>
 async fn send_at_command(port: &str, command: &str) -> Result<String, SimError> {
+    // answers to two at once would get mixed up
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
+    let timed_out =
+        || SimError::AtCommandError(format!("timed out waiting for a response to {command:?}"));
+
+    let (path, line) = (port.to_string(), format!("{command}\r"));
     let at = async {
-        let mut serial = tokio_serial::new(port, BAUD_RATE)
-            .open_native_async()
-            .map_err(|e| SimError::AtCommandError(format!("couldn't open {port}: {e}")))?;
-
-        serial.write_all(format!("{command}\r").as_bytes()).await?;
-
-        let mut response = String::new();
-        let mut chunk = [0u8; 512];
-        while !is_terminated(&response) {
-            let n = serial.read(&mut chunk).await?;
-            if n == 0 {
-                break;
-            }
-            response.push_str(&String::from_utf8_lossy(&chunk[..n]));
-        }
-        Ok::<_, SimError>(response)
+        let guard = ONE_AT_A_TIME.lock().await;
+        let (sender, receiver) = oneshot::channel();
+        // opening it could block for good. Nothing waits for this thread then,
+        // and as it keeps the guard, there's never more than one.
+        std::thread::spawn(move || {
+            let _ = sender.send(exchange(&path, &line));
+            drop(guard);
+        });
+        receiver.await
     };
-
-    let response = tokio::time::timeout(TIMEOUT, at).await.map_err(|_| {
-        SimError::AtCommandError(format!("timed out waiting for a response to {command:?}"))
-    })??;
+    let response = tokio::time::timeout(TIMEOUT * 2, at)
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(|e| SimError::AtCommandError(e.to_string()))??;
+    if !is_terminated(&response) {
+        return Err(timed_out());
+    }
 
     debug!("AT command {command:?} -> {response:?}");
     Ok(response)
+}
+
+/// Write a line, and read until the response is over or the time is up.
+///
+/// The port is opened without `O_NONBLOCK`. With it, the Orbic only allows that
+/// once, and fails with `EAGAIN` ever after.
+fn exchange(port: &str, line: &str) -> Result<String, SimError> {
+    let failed = |e: std::io::Error| SimError::AtCommandError(format!("couldn't open {port}: {e}"));
+    let mut file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(port)
+        .map_err(failed)?;
+    set_raw(&file).map_err(failed)?;
+
+    let deadline = Instant::now() + TIMEOUT;
+    file.write_all(line.as_bytes())?;
+    let mut response = String::new();
+    let mut chunk = [0u8; 512];
+    while !is_terminated(&response) && wait_readable(&file, deadline)? {
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        response.push_str(&String::from_utf8_lossy(&chunk[..n]));
+    }
+    Ok(response)
+}
+
+/// Keep the terminal layer from changing or echoing anything.
+fn set_raw(file: &std::fs::File) -> std::io::Result<()> {
+    let fd = file.as_raw_fd();
+    let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: the descriptor is open, and the settings are only used once
+    // `tcgetattr` has filled them in.
+    unsafe {
+        if libc::tcgetattr(fd, settings.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut settings = settings.assume_init();
+        libc::cfmakeraw(&mut settings);
+        settings.c_cflag |= libc::CREAD | libc::CLOCAL;
+        if libc::tcsetattr(fd, libc::TCSANOW, &settings) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Returns false once the deadline has passed.
+fn wait_readable(file: &std::fs::File, deadline: Instant) -> std::io::Result<bool> {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(false);
+        }
+        let mut poll = libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: there's exactly one entry, and it outlives the call.
+        match unsafe { libc::poll(&mut poll, 1, left.as_millis() as libc::c_int + 1) } {
+            0 => return Ok(false),
+            n if n > 0 => return Ok(true),
+            _ => {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
 }
 
 /// Whether a response buffer has reached a final result code. Same set pysim
@@ -193,6 +330,8 @@ fn parse_hplmnwact(payload: &[u8]) -> BTreeSet<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::FromRawFd;
+
     use super::*;
 
     fn set(plmns: &[&str]) -> BTreeSet<String> {
@@ -251,6 +390,78 @@ mod tests {
     #[test]
     fn errors_when_no_crsm_line_present() {
         assert!(parse_crsm_response("\r\n+CME ERROR: unknown\r\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn asks_again_and_again() {
+        let (mut modem, mut port) = (0, 0);
+        let mut name = [0; 128];
+        // SAFETY: all pointers are valid, and the unused ones may be null
+        let result = unsafe {
+            libc::openpty(
+                &mut modem,
+                &mut port,
+                name.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(result, 0);
+        // SAFETY: `openpty` ended it with a zero, and nobody else has `modem`
+        let (name, mut modem) = unsafe {
+            let name = std::ffi::CStr::from_ptr(name.as_ptr());
+            (
+                name.to_str().unwrap().to_string(),
+                std::fs::File::from_raw_fd(modem),
+            )
+        };
+        std::thread::spawn(move || {
+            let mut line = vec![];
+            let mut byte = [0];
+            while modem.read_exact(&mut byte).is_ok() {
+                line.push(byte[0]);
+                if byte[0] == b'\r' {
+                    let answer: &[u8] = match &line[..] {
+                        b"AT+SILENT\r" => b"",
+                        line if line.starts_with(b"AT+COPS") => {
+                            b"\r\n+COPS: 0,2,\"310410\",7\r\n\r\nOK\r\n"
+                        }
+                        _ => b"\r\n+CEREG: 2,1,\"1\",\"2\",7\r\n\r\nOK\r\n",
+                    };
+                    modem.write_all(answer).unwrap();
+                    line.clear();
+                }
+            }
+        });
+        for _ in 0..3 {
+            let cell = get_serving_cell(&name).await.unwrap();
+            assert_eq!((cell.plmn.as_str(), cell.tac, cell.cell), ("310-410", 1, 2));
+        }
+        assert!(send_at_command(&name, "AT+SILENT").await.is_err());
+        assert!(send_at_command("/dev/does-not-exist", "AT").await.is_err());
+    }
+
+    #[test]
+    fn parses_serving_cell() {
+        let echo = "AT+COPS=3,2;+COPS?;+COPS=3,0\r\r\n";
+        let operator = |answer: &str| parse_operator(&format!("{echo}{answer}\r\n\r\nOK\r\n"));
+        assert_eq!(operator("+COPS: 0,2,\"310410\",7").unwrap(), "310-410");
+        assert_eq!(operator("+COPS: 0,2,\"26001\",7").unwrap(), "260-01");
+        assert!(operator("+COPS: 0").is_err());
+        assert!(operator("+COPS: 0,2,\"310410\",2").is_err());
+        assert!(operator("+COPS: 0,0,\"AT&T\",7").is_err());
+
+        let echo = "AT+CEREG=2;+CEREG?;+CEREG=0\r\r\n";
+        let registration =
+            |answer: &str| parse_registration(&format!("{echo}{answer}\r\n\r\nOK\r\n"));
+        let found = registration("+CEREG: 2,5,\"1A2B\",\"0ABCDEF\",7").unwrap();
+        assert_eq!(found, (0x1a2b, 0xabcdef));
+        let found = registration("+CEREG: 2,5,\"1A2B\",\"DB\",\"0ABCDEF\",7").unwrap();
+        assert_eq!(found, (0x1a2b, 0xabcdef));
+        assert!(registration("+CEREG: 2,2").is_err());
+        assert!(registration("+CEREG: 2,2,\"1A2B\",\"0ABCDEF\",7").is_err());
+        assert!(registration("+CEREG: 2,1,\"1A2B\",\"FFFFFFFF\",7").is_err());
+        assert!(parse_registration("ERROR").is_err());
     }
 
     #[test]

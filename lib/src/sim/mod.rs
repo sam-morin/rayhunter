@@ -17,6 +17,24 @@ pub enum SimError {
     IoError(#[from] std::io::Error),
 }
 
+/// The cell that the modem is registered with
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServingCell {
+    /// `"MCC-MNC"`
+    pub plmn: String,
+    pub tac: u32,
+    /// The E-UTRAN cell identity, as in SIB1
+    pub cell: u32,
+}
+
+/// Ask the modem which LTE cell it is registered with.
+pub async fn serving_cell(device: &Device) -> Result<ServingCell, SimError> {
+    match device {
+        Device::Tplink | Device::Orbic => generic_at::get_serving_cell("/dev/smd7").await,
+        _ => Err(SimError::UnsupportedDevice),
+    }
+}
+
 /// Read the subscriber's home PLMNs from the SIM, as `"MCC-MNC"`. Empty on any
 /// failure, which callers must treat as "unknown".
 pub async fn home_plmn(device: &Device) -> BTreeSet<String> {

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use rayhunter::analysis::analyzer::Event;
 use rayhunter::measurements::{Measurement, Reading};
+use rayhunter::sim::ServingCell;
 
 use crate::battery::BatteryState;
 use crate::network::VpnInfo;
@@ -311,6 +312,31 @@ impl LiveData {
         }
     }
 
+    /// The cell in use, if it didn't identify itself
+    pub fn unknown_serving(&self, now: Instant) -> Option<CellKey> {
+        let (at, _) = self.signal.last()?;
+        let is_recent = now.duration_since(*at) <= READING_MAX_AGE;
+        self.serving.filter(|key| {
+            self.recording_since.is_some() && is_recent && !self.towers.contains_key(key)
+        })
+    }
+
+    /// Adds what the modem told about a cell. Returns false if that's no longer
+    /// the one in use, as it could then be about another one.
+    pub fn identified(&mut self, key: CellKey, cell: &ServingCell, now: Instant) -> bool {
+        if self.unknown_serving(now) != Some(key) {
+            return false;
+        }
+        let tower = Tower {
+            plmn: cell.plmn.replace('-', ""),
+            tac: cell.tac,
+            cell: cell.cell,
+            earfcn: key.1,
+        };
+        self.towers.insert(key, tower);
+        true
+    }
+
     /// Adds a message between the device and a tower, from the cell with this key
     /// if it's known. Returns suspicious encounters, as warnings.
     pub fn add_message(
@@ -541,6 +567,34 @@ mod tests {
         assert_eq!(snapshot(&live, start).collected, 1);
         live.add_measurement(measurement(Reading::Serving(signal(3, -90.0))), start);
         assert!(snapshot(&live, start).tower.is_none());
+    }
+
+    #[test]
+    fn test_modem_identifies_the_tower() {
+        let now = Instant::now();
+        let mut live = LiveData::default();
+        let cell = ServingCell {
+            plmn: "310-410".to_string(),
+            tac: 7,
+            cell: 300 << 8,
+        };
+        live.add_measurement(measurement(Reading::Serving(signal(1, -90.0))), now);
+        assert_eq!(live.unknown_serving(now), None);
+        live.recording_started(None, now);
+        let key = live.unknown_serving(now).unwrap();
+        assert_eq!(key.0, 1);
+        assert_eq!(live.unknown_serving(now + READING_MAX_AGE * 2), None);
+
+        // it moved on meanwhile
+        live.add_measurement(measurement(Reading::Serving(signal(2, -90.0))), now);
+        assert!(!live.identified(key, &cell, now));
+        live.add_measurement(measurement(Reading::Serving(signal(1, -90.0))), now);
+        assert!(live.identified(key, &cell, now));
+        assert_eq!(live.unknown_serving(now), None);
+        live.add_measurement(measurement(Reading::Serving(signal(1, -90.0))), now);
+        let data = snapshot(&live, now);
+        assert_eq!(data.tower.unwrap().plmn, "310410");
+        assert_eq!(data.visits, Some(1));
     }
 
     #[test]

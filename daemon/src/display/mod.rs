@@ -5,6 +5,7 @@ mod buttons;
 pub mod collection;
 pub mod encounters;
 mod generic_framebuffer;
+pub mod identify;
 pub mod journal;
 pub mod live;
 mod pages;

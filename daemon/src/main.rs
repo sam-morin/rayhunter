@@ -391,6 +391,14 @@ async fn run_with_config(
             gps_fixed_coords,
             live.clone(),
         );
+        if let Some(live) = &live {
+            display::identify::run_identify_worker(
+                &task_tracker,
+                live.clone(),
+                config.device.clone(),
+                shutdown_token.clone(),
+            );
+        }
         info!("Starting UI");
 
         let update_ui = match &config.device {
