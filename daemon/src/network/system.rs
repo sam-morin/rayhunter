@@ -11,6 +11,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use super::devices::Device;
+use super::dot;
 use super::firewall::{DNS_PORT, HOTSPOT, JUMPS_V4, JUMPS_V6, Plan, TUNNEL};
 use super::guest::{GUEST, GUEST_IP, Settings, dhcp_config};
 use super::hotspot::{self, Credentials};
@@ -457,6 +458,22 @@ impl System {
             }
             let _ = tokio::fs::remove_file(path).await;
         }
+    }
+
+    pub fn is_fake(&self) -> bool {
+        #[cfg(test)]
+        return self.fake.is_some();
+        #[cfg(not(test))]
+        false
+    }
+
+    pub fn dns_client(&self, provider: dot::Provider) -> dot::Client {
+        if self.is_fake() {
+            // nobody listens there
+            let address = std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1);
+            return dot::Client::with_addresses(provider, vec![address]);
+        }
+        dot::Client::new(provider)
     }
 
     /// Where to answer guests' DNS queries

@@ -12,6 +12,7 @@
         type Network,
     } from '$lib/network';
     import DevicesCard from './DevicesCard.svelte';
+    import DnsCard from './DnsCard.svelte';
     import GuestCard from './GuestCard.svelte';
     import HotspotCard from './HotspotCard.svelte';
     import RulesCard from './RulesCard.svelte';
@@ -51,7 +52,7 @@
 </script>
 
 {#if network}
-    {@const { vpn, hotspot, guest, devices, firewall, undo_secs } = network}
+    {@const { vpn, dns, hotspot, guest, devices, firewall, undo_secs } = network}
     {#if undo_secs !== null}
         <div
             class="sticky top-2 z-10 flex flex-wrap items-center justify-between gap-3 rounded-xl border-2 border-warning bg-white p-4 shadow-lg dark:bg-gray-900"
@@ -109,6 +110,7 @@
     <div class="grid items-start gap-4 lg:grid-cols-2">
         <div class="flex min-w-0 flex-col gap-4">
             <VpnCard {vpn} {is_busy} {change} />
+            <DnsCard {dns} {is_busy} {change} />
             <DevicesCard {devices} {firewall} {is_busy} {apply} />
         </div>
         <div class="flex min-w-0 flex-col gap-4">

@@ -21,6 +21,7 @@ pub fn builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(user_agent())
         .timeout(DEFAULT_TIMEOUT)
+        .dns_resolver(std::sync::Arc::new(crate::network::dot::OwnResolver))
 }
 
 /// Builds a [`reqwest::Client`] with the shared User-Agent and default timeout.

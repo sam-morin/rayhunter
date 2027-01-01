@@ -6,6 +6,7 @@ pub mod api;
 mod datagram;
 pub mod devices;
 pub mod dns;
+pub mod dot;
 pub mod firewall;
 pub mod guest;
 pub mod hotspot;
@@ -25,7 +26,8 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use wifi_station::{WifiState, WifiStatus};
 
-use dns::{Policy, SharedPolicy, Upstream};
+use dns::{Policy, Servers, SharedPolicy, Upstream};
+use dot::{DnsChange, DnsInfo, DnsState};
 use firewall::{DNS_PORT, Firewall, Plan, TUNNEL};
 use guest::{GuestChange, GuestInfo, GuestWifiInfo, Guests, Standing};
 use hotspot::{Credentials, HotspotChange, HotspotInfo};
@@ -276,6 +278,7 @@ pub struct VpnInfo {
 #[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
 pub struct NetworkInfo {
     pub vpn: VpnInfo,
+    pub dns: DnsInfo,
     pub hotspot: HotspotInfo,
     pub guest: GuestWifiInfo,
     pub devices: Vec<devices::Device>,
@@ -322,6 +325,9 @@ struct Inner {
     is_clean: bool,
     checked_at: Option<Instant>,
     policy: SharedPolicy,
+    dns: dot::Settings,
+    /// Exists while encrypted DNS is on
+    encrypted_dns: Option<Arc<dot::Client>>,
     devices: Option<(Instant, Vec<devices::Device>)>,
     locations: Option<(Instant, Vec<Location>)>,
     /// Whether we turned on forwarding, or the fast path off
@@ -359,6 +365,7 @@ pub struct NetworkControl {
     vpn_path: PathBuf,
     firewall_path: PathBuf,
     guest_path: PathBuf,
+    dns_path: PathBuf,
     /// Exists while a change of the hotspot can be undone
     old_hotspot_path: PathBuf,
 }
@@ -428,7 +435,8 @@ impl Inner {
             self.tunnel = None;
         }
         let has_guests = self.guests.settings.is_on;
-        if !is_on && self.firewall.is_empty() && !has_guests {
+        let is_encrypted = self.encrypted_dns.is_some();
+        if !is_on && self.firewall.is_empty() && !has_guests && !is_encrypted {
             return self.clean_up().await;
         }
         let has_kill_switch = self.vpn.as_ref().is_some_and(|vpn| vpn.kill_switch);
@@ -469,7 +477,7 @@ impl Inner {
             firewall: self.firewall.clone(),
             hotspot_ip,
             uses_vpn,
-            answers_dns: uses_vpn || !self.firewall.sites.is_empty(),
+            answers_dns: uses_vpn || is_encrypted || !self.firewall.sites.is_empty(),
             knows_direction: self.system.knows_direction().await,
             guests: has_guests.then(|| self.guests.online()),
         };
@@ -664,10 +672,16 @@ impl Inner {
 
     fn set_dns_policy(&self, uses_vpn: bool, status: &TunnelStatus) {
         let upstream = if !uses_vpn {
-            // the device's own
-            Some(Upstream {
-                servers: vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 53)],
-                interface: None,
+            Some(match &self.encrypted_dns {
+                Some(client) => {
+                    client.probe();
+                    Upstream::Encrypted(client.clone())
+                }
+                // the device's own
+                None => Upstream::Plain(Servers {
+                    addresses: vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 53)],
+                    interface: None,
+                }),
             })
         } else if status.connected_since.is_some() {
             let vpn = self.vpn.as_ref();
@@ -676,13 +690,13 @@ impl Inner {
             if servers.is_empty() {
                 servers.push(FALLBACK_DNS);
             }
-            Some(Upstream {
-                servers: servers
+            Some(Upstream::Plain(Servers {
+                addresses: servers
                     .into_iter()
                     .map(|ip| SocketAddrV4::new(ip, 53))
                     .collect(),
                 interface: Some(TUNNEL),
-            })
+            }))
         } else {
             None
         };
@@ -710,6 +724,29 @@ impl Inner {
         }
         self.is_clean = true;
         Ok(())
+    }
+
+    /// Starts or stops encrypted DNS, as the settings say.
+    fn start_dns(&mut self) {
+        let is_on = self.dns.is_encrypted;
+        self.encrypted_dns = is_on.then(|| Arc::new(self.system.dns_client(self.dns.provider)));
+        if !self.system.is_fake() {
+            dot::use_for_own_lookups(self.encrypted_dns.clone());
+        }
+    }
+
+    fn dns_info(&self) -> DnsInfo {
+        let (state, error) = match &self.encrypted_dns {
+            _ if self.uses_vpn(&self.status()) => (DnsState::Vpn, None),
+            Some(client) => client.state(),
+            None => (DnsState::Plain, None),
+        };
+        DnsInfo {
+            is_encrypted: self.dns.is_encrypted,
+            provider: self.dns.provider,
+            state,
+            error,
+        }
     }
 
     fn vpn_info(&self) -> VpnInfo {
@@ -791,39 +828,46 @@ impl NetworkControl {
         };
         let guest_path = folder.join("guest.json");
         let guests = load::<guest::Settings>(&guest_path).unwrap_or_default();
+        let dns_path = folder.join("dns.json");
+        let dns = load::<dot::Settings>(&dns_path).unwrap_or_default();
         let old_hotspot_path = folder.join("old-hotspot.json");
         // whoever restarts the device still has to join
         let old_hotspot = load::<Credentials>(&old_hotspot_path).map(|old| (old, Instant::now()));
+        let mut inner = Inner {
+            system,
+            vpn: load(&vpn_path),
+            firewall,
+            pending: None,
+            tunnel: None,
+            tunnels: 0,
+            problem: None,
+            applied: None,
+            is_clean: false,
+            checked_at: None,
+            policy: Default::default(),
+            dns,
+            encrypted_dns: None,
+            devices: None,
+            locations: None,
+            set_forwarding: false,
+            removed_fast_path: false,
+            guests: Guests::new(guests),
+            guests_wait_until: None,
+            guests_up: watch::Sender::new(false),
+            hotspot_name: String::new(),
+            old_hotspot,
+            restart_hotspot: false,
+            watch_hotspot: false,
+        };
+        inner.start_dns();
         let control = NetworkControl {
-            inner: Mutex::new(Inner {
-                system,
-                vpn: load(&vpn_path),
-                firewall,
-                pending: None,
-                tunnel: None,
-                tunnels: 0,
-                problem: None,
-                applied: None,
-                is_clean: false,
-                checked_at: None,
-                policy: Default::default(),
-                devices: None,
-                locations: None,
-                set_forwarding: false,
-                removed_fast_path: false,
-                guests: Guests::new(guests),
-                guests_wait_until: None,
-                guests_up: watch::Sender::new(false),
-                hotspot_name: String::new(),
-                old_hotspot,
-                restart_hotspot: false,
-                watch_hotspot: false,
-            }),
+            inner: Mutex::new(inner),
             screen: Default::default(),
             requests,
             vpn_path,
             firewall_path,
             guest_path,
+            dns_path,
             old_hotspot_path,
         };
         (Arc::new(control), receiver)
@@ -948,6 +992,7 @@ impl NetworkControl {
         let left = |at: &Instant| UNDO_AFTER.saturating_sub(at.elapsed());
         NetworkInfo {
             vpn: inner.vpn_info(),
+            dns: inner.dns_info(),
             hotspot: HotspotInfo {
                 name: inner.hotspot_name.clone(),
                 undo_secs: inner
@@ -964,6 +1009,25 @@ impl NetworkControl {
             firewall: inner.firewall.clone(),
             undo_secs: inner.pending.as_ref().map(|(_, at)| left(at).as_secs() + 1),
         }
+    }
+
+    pub async fn change_dns(&self, change: DnsChange) -> Result<NetworkInfo, String> {
+        let mut inner = self.inner.lock().await;
+        let old = inner.dns.clone();
+        let new = dot::Settings {
+            is_encrypted: change.is_encrypted.unwrap_or(old.is_encrypted),
+            provider: change.provider.unwrap_or(old.provider),
+        };
+        if new != old {
+            save(&self.dns_path, &new)?;
+            info!(
+                "encrypted DNS: {}, through {:?}",
+                new.is_encrypted, new.provider
+            );
+            inner.dns = new;
+            inner.start_dns();
+        }
+        Ok(self.finish(&mut inner).await)
     }
 
     /// Adds a config file and switches to it. One for the same server is

@@ -69,6 +69,7 @@ use utoipa::OpenApi;
         network::api::set_hotspot,
         network::api::keep_hotspot,
         network::api::undo_hotspot,
+        network::api::set_dns,
         network::api::set_guest,
         network::api::remove_guest,
         network::api::preview_welcome,

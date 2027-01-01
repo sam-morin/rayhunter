@@ -101,8 +101,19 @@ export interface GuestWifi {
     guests: Guest[];
 }
 
+/** How the names of sites are looked up */
+export interface Dns {
+    /** Whether that's encrypted while the VPN is off. With the VPN, it always is. */
+    is_encrypted: boolean;
+    provider: 'quad9' | 'cloudflare';
+    /** `vpn` if they go through the VPN, `plain` if anybody on the way can read them */
+    state: 'plain' | 'vpn' | 'connecting' | 'encrypted' | 'failed';
+    error: string | null;
+}
+
 export interface Network {
     vpn: Vpn;
+    dns: Dns;
     hotspot: Hotspot;
     guest: GuestWifi;
     devices: Device[];
@@ -128,6 +139,8 @@ export const add_vpn_config = (config: string, name: string) =>
     send('POST', '/vpn-config', { config, name: name || null });
 export const remove_vpn_config = (host: string) =>
     send('DELETE', `/vpn-config/${encodeURIComponent(host)}`);
+export const set_dns = (dns: Partial<Pick<Dns, 'is_encrypted' | 'provider'>>) =>
+    send('POST', '/dns', dns);
 export const set_hotspot = (hotspot: { name: string; password?: string }) =>
     send('POST', '/hotspot', hotspot);
 export const keep_hotspot = () => send('POST', '/hotspot/keep');
@@ -141,6 +154,50 @@ export const set_guest_wifi = (
 export const remove_guest = (mac: string) => send('DELETE', `/guest/${encodeURIComponent(mac)}`);
 export async function get_locations(): Promise<VpnLocation[]> {
     return JSON.parse(await req('GET', '/api/network/locations'));
+}
+
+export const DNS_PROVIDERS: Record<Dns['provider'], { name: string; about: string }> = {
+    quad9: { name: 'Quad9', about: 'blocks dangerous sites' },
+    cloudflare: { name: 'Cloudflare', about: 'fast, blocks nothing' },
+};
+
+/** Tells who can see which sites are looked up */
+export function dns_text(dns: Dns): {
+    kind: 'safe' | 'open' | 'waiting' | 'failed';
+    title: string;
+    details: string;
+} {
+    const { name } = DNS_PROVIDERS[dns.provider];
+    switch (dns.state) {
+        case 'vpn':
+            return {
+                kind: 'safe',
+                title: 'Protected by the VPN',
+                details: dns.is_encrypted
+                    ? `Only your VPN provider sees them. ${name} takes over when the VPN is off.`
+                    : "Only your VPN provider sees them. They won't be encrypted when the VPN is off.",
+            };
+        case 'encrypted':
+            return {
+                kind: 'safe',
+                title: `Encrypted, through ${name}`,
+                details: `Only ${name} sees them.`,
+            };
+        case 'connecting':
+            return { kind: 'waiting', title: `Connecting to ${name}…`, details: 'One moment.' };
+        case 'failed':
+            return {
+                kind: 'failed',
+                title: `Can't reach ${name}`,
+                details: dns.error ?? "Sites won't load right now.",
+            };
+        case 'plain':
+            return {
+                kind: 'open',
+                title: 'Not encrypted',
+                details: 'The Wi-Fi you joined, or your carrier, can see them.',
+            };
+    }
 }
 
 /** Why two servers may be less private than they could be, or null */

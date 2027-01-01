@@ -267,7 +267,7 @@ async fn test_kill_switch() {
     assert!(v6.contains("-A RH_PRE -j DROP\n"));
     // no DNS around the tunnel
     let policy = control.inner.lock().await.policy.clone();
-    assert_eq!(policy.lock().unwrap().upstream, None);
+    assert!(policy.lock().unwrap().upstream.is_none());
 
     // without it, the internet goes on until there's a tunnel
     let change = VpnChange {
@@ -668,4 +668,55 @@ async fn test_guest_wifi_that_fails() {
     // it doesn't try all the time
     control.tick().await;
     assert!(!fake.take_log().join("\n").contains("interface add"));
+}
+
+#[tokio::test]
+async fn test_encrypted_dns() {
+    crate::crypto_provider::install_default();
+    let _dns = DNS.lock().await;
+    let folder = tempfile::tempdir().unwrap();
+    let (control, fake) = control(folder.path());
+    let info = control.info().await;
+    assert!(!info.dns.is_encrypted && info.dns.state == DnsState::Plain);
+    fake.take_log();
+
+    let change = |json: &str| serde_json::from_str::<DnsChange>(json).unwrap();
+    let info = control
+        .change_dns(change(r#"{"is_encrypted":true}"#))
+        .await
+        .unwrap();
+    assert_eq!(info.dns.provider, dot::Provider::Quad9);
+    assert_ne!(info.dns.state, DnsState::Plain);
+    let log = fake.take_log().join("\n");
+    assert!(log.contains("-A RH_DNS -i bridge0 -p udp -m udp --dport 53 -j REDIRECT"));
+    let uses_tls = async || {
+        let policy = control.inner.lock().await.policy.lock().unwrap().clone();
+        matches!(policy.upstream, Some(Upstream::Encrypted(_)))
+    };
+    assert!(uses_tls().await);
+    // nobody listens, and it doesn't quietly go on without TLS
+    for _ in 0..100 {
+        if control.info().await.dns.state == DnsState::Failed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    control.tick().await;
+    assert_eq!(control.info().await.dns.state, DnsState::Failed);
+    assert!(uses_tls().await);
+
+    let info = control
+        .change_dns(change(r#"{"provider":"cloudflare"}"#))
+        .await
+        .unwrap();
+    assert!(info.dns.is_encrypted && info.dns.provider == dot::Provider::Cloudflare);
+    let (again, _) = self::control(folder.path());
+    assert!(again.info().await.dns.is_encrypted);
+
+    let info = control
+        .change_dns(change(r#"{"is_encrypted":false}"#))
+        .await
+        .unwrap();
+    assert_eq!(info.dns.state, DnsState::Plain);
+    assert!(!fake.has("iptables -t nat PREROUTING -j RH_DNS"));
 }

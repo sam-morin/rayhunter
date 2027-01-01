@@ -8,6 +8,7 @@ use axum::http::StatusCode;
 use axum::response::Html;
 use serde::Deserialize;
 
+use super::dot::DnsChange;
 use super::firewall::Firewall;
 use super::guest::GuestChange;
 use super::hotspot::HotspotChange;
@@ -208,6 +209,25 @@ pub async fn keep_hotspot(State(state): State<Arc<ServerState>>) -> Answer<Netwo
 ))]
 pub async fn undo_hotspot(State(state): State<Arc<ServerState>>) -> Answer<NetworkInfo> {
     answer(control(&state)?.undo_hotspot().await)
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    post,
+    path = "/api/network/dns",
+    tag = "Network",
+    request_body = DnsChange,
+    responses(
+        (status = StatusCode::OK, description = "Success", body = NetworkInfo),
+        (status = StatusCode::BAD_REQUEST, description = "Couldn't save it")
+    ),
+    summary = "Change the DNS",
+    description = "Turn encrypted DNS on or off, or choose who looks up the names. Everything is optional."
+))]
+pub async fn set_dns(
+    State(state): State<Arc<ServerState>>,
+    Json(change): Json<DnsChange>,
+) -> Answer<NetworkInfo> {
+    answer(control(&state)?.change_dns(change).await)
 }
 
 #[cfg_attr(feature = "apidocs", utoipa::path(

@@ -138,6 +138,7 @@ fn get_router() -> AppRouter {
             "/api/network/hotspot/undo",
             post(network::api::undo_hotspot),
         )
+        .route("/api/network/dns", post(network::api::set_dns))
         .route("/api/network/guest", post(network::api::set_guest))
         .route(
             "/api/network/guest/welcome",

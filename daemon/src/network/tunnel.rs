@@ -407,6 +407,10 @@ mod engine {
     }
 
     fn look_up(server: &Server) -> Result<SocketAddrV4, String> {
+        let found = crate::network::dot::look_up_own_blocking(&server.host);
+        if let Some(ip) = found.first() {
+            return Ok(SocketAddrV4::new(*ip, server.port));
+        }
         let addresses = (server.host.as_str(), server.port).to_socket_addrs().ok();
         addresses
             .and_then(|mut all| {

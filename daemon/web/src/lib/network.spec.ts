@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+    dns_text,
     double_hint,
     find_locations,
     config_problem,
@@ -9,6 +10,7 @@ import {
     rule_text,
     wifi_name_problem,
     wifi_password_problem,
+    type Dns,
     type Rule,
     type Vpn,
 } from './network';
@@ -26,6 +28,14 @@ Endpoint = vpn.example.com:51820
 `;
 
 describe('network', () => {
+    it('tells who sees what is looked up', () => {
+        const dns: Dns = { is_encrypted: true, provider: 'quad9', state: 'vpn', error: null };
+        expect(dns_text(dns).details).toContain('Quad9 takes over');
+        expect(dns_text({ ...dns, is_encrypted: false }).details).toContain("won't be encrypted");
+        expect(dns_text({ ...dns, state: 'encrypted' }).kind).toBe('safe');
+        expect(dns_text({ ...dns, state: 'plain' }).kind).toBe('open');
+        expect(dns_text({ ...dns, state: 'failed', error: 'No.' }).details).toBe('No.');
+    });
     it('checks Wi-Fi names and passwords', () => {
         expect(wifi_name_problem('Guest Wi-Fi')).toBeNull();
         expect(wifi_name_problem('a'.repeat(32))).toBeNull();

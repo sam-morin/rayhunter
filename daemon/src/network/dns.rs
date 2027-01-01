@@ -13,9 +13,12 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
+use super::dot;
+
 const ANSWER_WITHIN: Duration = Duration::from_secs(3);
 const MAX_AT_ONCE: usize = 64;
 const MAX_UDP: usize = 4096;
+const MIN_UDP: usize = 512;
 const NO_SUCH_NAME: u8 = 3;
 const SERVER_FAILURE: u8 = 2;
 /// Without these names, browsers and iPhones use this DNS instead of their own
@@ -26,14 +29,20 @@ const TURNS_OFF_OTHER_DNS: [&str; 3] = [
     "mask-h2.icloud.com",
 ];
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Upstream {
-    pub servers: Vec<SocketAddrV4>,
+#[derive(Clone)]
+pub struct Servers {
+    pub addresses: Vec<SocketAddrV4>,
     /// Only to use this network interface
     pub interface: Option<&'static str>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone)]
+pub enum Upstream {
+    Plain(Servers),
+    Encrypted(Arc<dot::Client>),
+}
+
+#[derive(Clone, Default)]
 pub struct Policy {
     pub sites: Vec<String>,
     /// None answers nothing, such as while the VPN is down
@@ -85,7 +94,25 @@ fn refusal(query: &[u8], end: usize, code: u8) -> Vec<u8> {
     answer
 }
 
-async fn ask_udp(query: &[u8], server: SocketAddrV4, upstream: &Upstream) -> io::Result<Vec<u8>> {
+/// How much a UDP answer may have, which the query tells in its last record
+fn max_udp(query: &[u8], end: usize) -> usize {
+    let has_one_more = query[6..12] == [0, 0, 0, 0, 0, 1];
+    match query.get(end..end + 5) {
+        Some(&[0, 0, 41, high, low]) if has_one_more => {
+            (u16::from_be_bytes([high, low]) as usize).clamp(MIN_UDP, MAX_UDP)
+        }
+        _ => MIN_UDP,
+    }
+}
+
+/// Tells that the answer doesn't fit, so that it's asked again over TCP
+fn too_long(query: &[u8], end: usize) -> Vec<u8> {
+    let mut answer = refusal(query, end, 0);
+    answer[2] |= 2;
+    answer
+}
+
+async fn ask_udp(query: &[u8], server: SocketAddrV4, upstream: &Servers) -> io::Result<Vec<u8>> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
     #[cfg(target_os = "linux")]
     socket.bind_device(upstream.interface.map(str::as_bytes))?;
@@ -116,7 +143,7 @@ async fn write_tcp(stream: &mut TcpStream, message: &[u8]) -> io::Result<()> {
     stream.write_all(&all).await
 }
 
-async fn ask_tcp(query: &[u8], server: SocketAddrV4, upstream: &Upstream) -> io::Result<Vec<u8>> {
+async fn ask_tcp(query: &[u8], server: SocketAddrV4, upstream: &Servers) -> io::Result<Vec<u8>> {
     let socket = TcpSocket::new_v4()?;
     #[cfg(target_os = "linux")]
     socket.bind_device(upstream.interface.map(str::as_bytes))?;
@@ -142,17 +169,26 @@ async fn answer(query: &[u8], policy: &SharedPolicy, is_tcp: bool) -> Option<Vec
     if is_blocked {
         return Some(refusal(query, end, NO_SUCH_NAME));
     }
-    if let Some(upstream) = upstream {
-        for server in &upstream.servers {
-            let found = if is_tcp {
-                timeout(ANSWER_WITHIN, ask_tcp(query, *server, &upstream)).await
-            } else {
-                timeout(ANSWER_WITHIN, ask_udp(query, *server, &upstream)).await
-            };
-            if let Ok(Ok(answer)) = found {
-                return Some(answer);
+    match upstream {
+        Some(Upstream::Plain(servers)) => {
+            for server in &servers.addresses {
+                let found = if is_tcp {
+                    timeout(ANSWER_WITHIN, ask_tcp(query, *server, &servers)).await
+                } else {
+                    timeout(ANSWER_WITHIN, ask_udp(query, *server, &servers)).await
+                };
+                if let Ok(Ok(answer)) = found {
+                    return Some(answer);
+                }
             }
         }
+        Some(Upstream::Encrypted(client)) => {
+            if let Some(answer) = client.ask(query).await {
+                let fits = is_tcp || answer.len() <= max_udp(query, end);
+                return Some(if fits { answer } else { too_long(query, end) });
+            }
+        }
+        None => {}
     }
     Some(refusal(query, end, SERVER_FAILURE))
 }
@@ -236,6 +272,22 @@ mod tests {
     }
 
     #[test]
+    fn test_max_udp() {
+        let mut query = query("example.com");
+        let end = query.len();
+        assert_eq!(max_udp(&query, end), 512);
+        let short = too_long(&query, end);
+        assert_eq!(
+            (short.len(), short[2] & 0x82, short[3] & 0xf),
+            (end, 0x82, 0)
+        );
+        query[11] = 1;
+        query.extend([0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(max_udp(&query, end), 1232);
+        assert_eq!(too_long(&query, end)[11], 0);
+    }
+
+    #[test]
     fn test_is_below() {
         assert!(is_below("example.com", "example.com"));
         assert!(is_below("a.b.example.com", "example.com"));
@@ -258,10 +310,10 @@ mod tests {
         });
         let policy = SharedPolicy::new(Mutex::new(Policy {
             sites: vec!["example.com".to_string()],
-            upstream: Some(Upstream {
-                servers: vec![server],
+            upstream: Some(Upstream::Plain(Servers {
+                addresses: vec![server],
                 interface: None,
-            }),
+            })),
         }));
         let stop = CancellationToken::new();
         let address = serve("127.0.0.1:0".parse().unwrap(), policy.clone(), stop.clone())
