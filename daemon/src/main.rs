@@ -4,6 +4,7 @@ mod cleanup;
 mod config;
 mod crypto_provider;
 mod diag;
+mod diagnostics;
 mod display;
 mod error;
 mod gps;
@@ -94,6 +95,10 @@ fn get_router() -> AppRouter {
         .route("/api/qmdl-manifest", get(get_qmdl_manifest))
         .route("/api/log", get(get_log))
         .route("/api/log/previous", get(get_previous_log))
+        .route("/api/log/tail", get(diagnostics::get_log_tail))
+        .route("/api/log/kernel", get(diagnostics::get_kernel_log))
+        .route("/api/diagnostics", get(diagnostics::get_diagnostics))
+        .route("/api/reboot", post(diagnostics::reboot))
         .route("/api/start-recording", post(start_recording))
         .route("/api/stop-recording", post(stop_recording))
         .route("/api/delete-recording/{name}", post(delete_recording))
@@ -286,6 +291,7 @@ fn run_shutdown_thread(
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), RayhunterError> {
     rayhunter::init_logging(log::LevelFilter::Info);
+    diagnostics::init();
 
     crate::crypto_provider::install_default();
 

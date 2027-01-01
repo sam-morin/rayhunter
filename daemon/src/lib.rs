@@ -4,6 +4,7 @@ pub mod cleanup;
 pub mod config;
 pub mod crypto_provider;
 pub mod diag;
+pub mod diagnostics;
 pub mod display;
 pub mod error;
 pub mod gps;
@@ -45,6 +46,10 @@ use utoipa::OpenApi;
         stats::get_update_status,
         stats::get_log,
         stats::get_previous_log,
+        diagnostics::get_log_tail,
+        diagnostics::get_kernel_log,
+        diagnostics::get_diagnostics,
+        diagnostics::reboot,
         diag::start_recording,
         diag::stop_recording,
         diag::delete_recording,

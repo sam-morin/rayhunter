@@ -28,11 +28,11 @@
     import ClockDriftAlert from '$lib/components/ClockDriftAlert.svelte';
     import ConfigForm from '$lib/components/ConfigForm.svelte';
     import LiveTab from '$lib/components/LiveTab.svelte';
-    import LogView from '$lib/components/LogView.svelte';
     import MapTab from '$lib/components/MapTab.svelte';
     import NetworkTab from '$lib/components/NetworkTab.svelte';
     import NoDiagMessagesAlert from '$lib/components/NoDiagMessagesAlert.svelte';
     import RecordingsTab from '$lib/components/RecordingsTab.svelte';
+    import SystemTab from '$lib/components/SystemTab.svelte';
     import ThemeToggle from '$lib/components/ThemeToggle.svelte';
     import TrafficTab from '$lib/components/TrafficTab.svelte';
     import TowersTab from '$lib/components/TowersTab.svelte';
@@ -63,7 +63,14 @@
             label: 'Settings',
             icon: 'M4 7h10M18 7h2M4 17h2M10 17h10M16 5v4M8 15v4',
         },
+        {
+            id: 'system',
+            label: 'System',
+            icon: 'M4 5h16v10H4zM9 20h6M12 15v5M7 10h3l1-2 2 4 1-2h3',
+        },
     ];
+    /** On a phone, there's only room for the others */
+    const NOT_ON_PHONES = 'system';
     const LINKS = [
         { label: 'Docs', href: 'https://efforg.github.io/rayhunter/' },
         { label: 'Report an issue', href: 'https://github.com/EFForg/rayhunter/issues' },
@@ -83,7 +90,6 @@
     let gps_data: GpsData | null = $state(null);
     let update_status: UpdateStatus | null = $state(null);
     let update_error: string | undefined = $state(undefined);
-    let logview_shown: boolean = $state(false);
     let battery = $derived(system_stats?.battery_status);
 
     // The tab is part of the address, so that reloading and going back work.
@@ -140,8 +146,8 @@
 <svelte:head><title>Rayhunter</title></svelte:head>
 <svelte:window onhashchange={read_tab} />
 
-{#snippet tab_links(style: string, active: string, inactive: string)}
-    {#each TABS as { id, label, icon } (id)}
+{#snippet tab_links(tabs: typeof TABS, style: string, active: string, inactive: string)}
+    {#each tabs as { id, label, icon } (id)}
         <a
             href="#{id}"
             class="{style} {tab === id ? active : inactive}"
@@ -162,21 +168,20 @@
     {/each}
 {/snippet}
 
-<LogView bind:shown={logview_shown} />
-
 <header class="bg-[#0d4a66] text-white">
     <div class="mx-auto flex max-w-7xl items-center gap-4 px-4 py-2">
         <img src="/rayhunter_text.png" alt="Rayhunter" class="h-9" />
         <nav class="hidden gap-1 md:flex" aria-label="Pages">
             {@render tab_links(
-                'flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold',
+                TABS,
+                'flex items-center gap-2 rounded-lg px-2 py-2 text-sm font-semibold lg:px-3',
                 'bg-white/20',
                 'hover:bg-white/10'
             )}
         </nav>
         <div class="ml-auto flex items-center gap-4 text-sm">
             {#if loaded}
-                <span class="flex items-center gap-2">
+                <a href="#system" class="flex items-center gap-2" title="System">
                     <span
                         class="h-2.5 w-2.5 rounded-full {current_entry && update_error === undefined
                             ? 'bg-[#53e06a]'
@@ -187,7 +192,7 @@
                     {:else}
                         {current_entry ? 'Recording' : 'Not recording'}
                     {/if}
-                </span>
+                </a>
             {/if}
             {#if battery}
                 <span class="hidden sm:inline"
@@ -248,6 +253,8 @@
             <TowersTab {towers} {marks} />
         {:else if tab === 'network'}
             <NetworkTab />
+        {:else if tab === 'system'}
+            <SystemTab {live} stats={system_stats} is_recording={!!current_entry} />
         {/if}
         <!-- stays, so that switching tabs doesn't lose changes -->
         <ConfigForm shown={tab === 'settings'} />
@@ -255,9 +262,8 @@
             <div
                 class="mx-auto flex w-full max-w-3xl flex-wrap gap-x-6 gap-y-3 px-1 py-2 text-sm font-semibold"
             >
-                <button
-                    class="text-blue-600 underline dark:text-blue-400"
-                    onclick={() => (logview_shown = true)}>Logs</button
+                <a href="#system" class="text-blue-600 underline dark:text-blue-400"
+                    >System, logs and reboot</a
                 >
                 {#each LINKS as { label, href } (href)}
                     <a
@@ -283,6 +289,7 @@
     aria-label="Pages"
 >
     {@render tab_links(
+        TABS.filter(({ id }) => id !== NOT_ON_PHONES),
         'flex min-w-0 flex-1 flex-col items-center gap-1 py-2 text-[10px] font-semibold',
         'text-blue-600 dark:text-blue-400',
         'text-gray-500 dark:text-gray-400'
