@@ -11,6 +11,7 @@ mod http_client;
 mod key_input;
 mod log_limit;
 mod measurements;
+mod network;
 mod notifications;
 mod pcap;
 mod place_scan;
@@ -41,6 +42,7 @@ use crate::error::RayhunterError;
 use crate::gps::{get_gps, post_gps, post_owntracks};
 use crate::log_limit::run_log_limit_worker;
 use crate::measurements::get_measurements;
+use crate::network::{NetworkControl, run_network_worker};
 use crate::notifications::{NotificationService, run_notification_worker};
 use crate::pcap::get_pcap;
 use crate::place_scan::run_place_scan_worker;
@@ -62,7 +64,7 @@ use analysis::{
 };
 use axum::Router;
 use axum::response::Redirect;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use diag::{
     DiagDeviceCtrlMessage, delete_all_recordings, delete_recording, get_analysis_report,
     start_recording, stop_recording,
@@ -107,6 +109,26 @@ fn get_router() -> AppRouter {
         .route("/api/live", get(get_live))
         .route("/api/map", get(get_map))
         .route("/api/clear-map", post(clear_map))
+        .route("/api/network", get(network::api::get_network))
+        .route("/api/network/vpn", post(network::api::set_vpn))
+        .route(
+            "/api/network/vpn-config",
+            post(network::api::add_vpn_config),
+        )
+        .route(
+            "/api/network/vpn-config/{host}",
+            delete(network::api::remove_vpn_config),
+        )
+        .route("/api/network/locations", get(network::api::get_locations))
+        .route("/api/network/firewall", post(network::api::set_firewall))
+        .route(
+            "/api/network/firewall/keep",
+            post(network::api::keep_firewall),
+        )
+        .route(
+            "/api/network/firewall/undo",
+            post(network::api::undo_firewall),
+        )
         .route("/api/modes", get(get_modes))
         .route("/api/mode", post(set_mode))
         .route("/api/forget-place/{name}", post(forget_place))
@@ -288,6 +310,20 @@ async fn run_with_config(
         SettingsStore::load(Path::new(&args.config_path).with_file_name("screen.json"));
 
     let mut live_data = None;
+    let mut network = None;
+    if !config.debug_mode && matches!(config.device, Device::Orbic) {
+        let folder = Path::new(&args.config_path).parent();
+        let (control, requests) = NetworkControl::new(folder.unwrap_or(Path::new("/")));
+        // before anything else, so that the VPN's kill switch leaves no gap
+        control.tick().await;
+        run_network_worker(
+            &task_tracker,
+            control.clone(),
+            requests,
+            shutdown_token.clone(),
+        );
+        network = Some(control);
+    }
     if !config.debug_mode {
         run_log_limit_worker(&task_tracker, shutdown_token.clone());
         let file = |name| Path::new(&args.config_path).with_file_name(name);
@@ -352,6 +388,7 @@ async fn run_with_config(
                     live,
                     wifi: wifi_status.clone(),
                     settings: screen_settings.clone(),
+                    network: network.clone(),
                 },
             ),
             None => update_ui(&task_tracker, &config, shutdown_token.clone(), ui_update_rx),
@@ -456,6 +493,7 @@ async fn run_with_config(
         wifi_status,
         screen_settings,
         live_data,
+        network,
         wifi_scan_lock: tokio::sync::Mutex::new(()),
         gps_state: Arc::new(tokio::sync::RwLock::new(initial_gps)),
         owntracks_failed: Default::default(),

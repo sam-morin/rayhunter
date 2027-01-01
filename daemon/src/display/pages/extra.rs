@@ -1,5 +1,6 @@
 //! More pages: radar, hunt, collection, network, QR code and settings.
 
+use crate::network::{Favorite, VpnInfo, VpnState};
 use qrcodegen::{QrCode, QrCodeEcc};
 use wifi_station::WifiState;
 
@@ -499,38 +500,142 @@ pub fn render_settings(data: &ScreenData, chosen: Option<usize>) -> Canvas {
     canvas.themed(settings.theme)
 }
 
-/// The list of modes, and the device's own menu after them
-pub fn render_modes(data: &ScreenData, chosen: usize) -> Canvas {
+/// A list to go through with the button. Each row has a name, something short
+/// on the right and whether it's less important.
+fn menu(
+    data: &ScreenData,
+    title: &str,
+    rows: &[(&str, &str, bool)],
+    chosen: usize,
+    hint: &str,
+) -> Canvas {
     const SHOWN: usize = 6;
     let mut canvas = Canvas::new(BACKGROUND);
-    canvas.header("WHERE ARE YOU?", BLUE, data);
+    canvas.header(title, BLUE, data);
     let first = (chosen + 1).saturating_sub(SHOWN);
-    for i in (first..=data.modes.len()).take(SHOWN) {
+    for (i, (name, right, is_minor)) in rows.iter().enumerate().skip(first).take(SHOWN) {
         let y = 18 + (i - first) as i32 * 14;
         let is_chosen = i == chosen;
         if is_chosen {
             canvas.rect(2, y, W - 4, 14, BLUE);
         }
-        let mode = data.modes.get(i);
-        let name = mode.map_or("Orbic menu", Mode::name);
-        let color = match mode {
+        let color = match is_minor {
             _ if is_chosen => BACKGROUND,
-            Some(_) => TEXT,
-            None => DIM,
+            true => DIM,
+            false => TEXT,
         };
-        canvas.text(name, 6, y + 1, &FONT_7X13_BOLD, color);
-        if mode == Some(&data.mode) {
-            canvas.text_right("now", W - 6, y + 2, &FONT_6X10, color);
+        let room = if right.is_empty() { 17 } else { 13 };
+        for line in wrap(name, room, 1) {
+            canvas.text(&line, 6, y + 1, &FONT_7X13_BOLD, color);
         }
+        canvas.text_right(right, W - 6, y + 2, &FONT_6X10, color);
     }
+    canvas.text_center("tap: next   hold: choose", 106, &FONT_5X8, YELLOW);
+    canvas.text_center(hint, 116, &FONT_5X8, DIM);
+    canvas.themed(data.settings.theme)
+}
+
+/// The list of modes, and the device's own menu after them
+pub fn render_modes(data: &ScreenData, chosen: usize) -> Canvas {
+    let mut rows: Vec<_> = data
+        .modes
+        .iter()
+        .map(|mode| {
+            let right = if *mode == data.mode { "now" } else { "" };
+            (mode.name(), right, false)
+        })
+        .collect();
+    rows.push(("Orbic menu", "", true));
     let hint = if chosen == data.modes.len() {
         "hold to open"
     } else {
         "sets itself in 3 seconds"
     };
-    canvas.text_center("tap: next   hold: choose", 106, &FONT_5X8, YELLOW);
-    canvas.text_center(hint, 116, &FONT_5X8, DIM);
-    canvas.themed(data.settings.theme)
+    menu(data, "WHERE ARE YOU?", &rows, chosen, hint)
+}
+
+/// The locations that the VPN's menu offers, after the switch
+pub fn vpn_choices(vpn: &VpnInfo) -> Vec<&Favorite> {
+    let mut choices: Vec<&Favorite> = vec![];
+    for server in vpn.server.iter().chain(&vpn.favorites).chain(&vpn.files) {
+        if choices.iter().all(|other| other.host != server.host) {
+            choices.push(server);
+        }
+    }
+    choices
+}
+
+pub fn render_vpn_menu(data: &ScreenData, chosen: usize) -> Canvas {
+    let toggle = if data.vpn.is_on {
+        "Turn off"
+    } else {
+        "Turn on"
+    };
+    let mut rows = vec![(toggle, "", false)];
+    for location in vpn_choices(&data.vpn) {
+        let is_current = data
+            .vpn
+            .server
+            .as_ref()
+            .is_some_and(|s| s.host == location.host);
+        rows.push((&location.name, if is_current { "now" } else { "" }, false));
+    }
+    menu(data, "VPN", &rows, chosen, "wait to go back")
+}
+
+/// Such as "1.3 GB"
+fn bytes_text(bytes: u64) -> String {
+    match bytes as f64 {
+        b if b < 1e3 => format!("{bytes} B"),
+        b if b < 1e6 => format!("{:.0} KB", b / 1e3),
+        b if b < 1e9 => format!("{:.1} MB", b / 1e6),
+        b => format!("{:.1} GB", b / 1e9),
+    }
+}
+
+/// Whether the hotspot goes through the VPN
+pub(super) fn vpn(canvas: &mut Canvas, data: &ScreenData) {
+    let vpn = &data.vpn;
+    canvas.header("VPN", BLUE, data);
+    let Some(server) = &vpn.server else {
+        canvas.text_center("Not set up", 36, &FONT_7X13_BOLD, TEXT);
+        canvas.text_center("Add it on the web", 58, &FONT_6X10, DIM);
+        canvas.text_center("page, under Network.", 69, &FONT_6X10, DIM);
+        return;
+    };
+    let (state, color) = match vpn.state {
+        VpnState::Off => ("Off", DIM),
+        VpnState::Connecting => ("Connecting...", YELLOW),
+        VpnState::Connected => ("Connected", data.good()),
+        VpnState::Failed => ("Can't connect", RED),
+    };
+    canvas.text(state, 5, 20, &FONT_7X13_BOLD, color);
+    for line in wrap(&server.name, 20, 1) {
+        canvas.text(&line, 5, 36, &FONT_6X10, TEXT);
+    }
+    if let Some(secs) = vpn.connected_secs {
+        let rows = [
+            ("for", duration_text(Duration::from_secs(secs))),
+            ("down", bytes_text(vpn.down_bytes)),
+            ("up", bytes_text(vpn.up_bytes)),
+        ];
+        for (i, (label, value)) in rows.iter().enumerate() {
+            let y = 54 + i as i32 * 14;
+            canvas.text(label, 5, y, &FONT_6X10, DIM);
+            canvas.text_right(value, W - 5, y, &FONT_6X10, TEXT);
+            canvas.rect(5, y + 11, W - 10, 1, PANEL);
+        }
+    } else {
+        let lines = match vpn.is_on {
+            true if vpn.kill_switch => ["Internet is paused", "until it connects."],
+            true => ["Internet goes around", "the VPN meanwhile."],
+            false => ["Internet doesn't use", "the VPN."],
+        };
+        for (i, line) in lines.into_iter().enumerate() {
+            canvas.text(line, 5, 58 + i as i32 * 11, &FONT_6X10, DIM);
+        }
+    }
+    canvas.text_center("hold Menu: change", 110, &FONT_5X8, YELLOW);
 }
 
 /// Confirms the mode

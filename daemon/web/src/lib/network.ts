@@ -1,0 +1,192 @@
+import { req } from './utils.svelte';
+
+/** A VPN server, by its name or address */
+export interface VpnServer {
+    host: string;
+    name: string;
+}
+
+export interface VpnLocation extends VpnServer {
+    country: string;
+    /** How busy it is, in percent */
+    load: number;
+}
+
+export interface Vpn {
+    is_on: boolean;
+    /** Whether the internet stops while the VPN is down */
+    kill_switch: boolean;
+    state: 'off' | 'connecting' | 'connected' | 'failed';
+    error: string | null;
+    /** Null without a config file. The keys never leave the device. */
+    server: VpnServer | null;
+    /** All config files */
+    files: VpnServer[];
+    /** Whether one of them works with the provider's other locations */
+    can_pick_location: boolean;
+    /** Those that the device's screen offers */
+    favorites: VpnServer[];
+    connected_secs: number | null;
+    down_bytes: number;
+    up_bytes: number;
+}
+
+export type Access = 'full' | 'no_internet' | 'blocked';
+
+export interface Device {
+    mac: string;
+    name: string | null;
+    ip: string | null;
+    is_online: boolean;
+}
+
+export type Protocol = 'any' | 'tcp' | 'udp';
+
+export interface Rule {
+    is_on: boolean;
+    action: 'block' | 'allow';
+    /** MAC address, or null for every device */
+    device: string | null;
+    /** IPv4 address or range, or null for anywhere */
+    address: string | null;
+    protocol: Protocol;
+    /** Such as `443` or `8000-8100`, or null for all */
+    port: string | null;
+}
+
+/** What the user can change. It's always sent as a whole. */
+export interface Firewall {
+    /** By MAC address, only devices without full access */
+    access: Record<string, Access>;
+    /** The first one that fits counts */
+    rules: Rule[];
+    /** Blocked with everything below them */
+    sites: string[];
+    /** Whether others on a Wi-Fi network that the device joined can't reach it */
+    hide_on_wifi: boolean;
+}
+
+export interface Network {
+    vpn: Vpn;
+    devices: Device[];
+    firewall: Firewall;
+    /** How long until the last change undoes itself, unless it's kept */
+    undo_secs: number | null;
+}
+
+async function send(method: string, path: string, body?: unknown): Promise<Network> {
+    return JSON.parse(await req(method, `/api/network${path}`, body));
+}
+
+export const get_network = () => send('GET', '');
+export const set_vpn = (vpn: {
+    is_on?: boolean;
+    kill_switch?: boolean;
+    location?: string;
+    favorites?: string[];
+}) => send('POST', '/vpn', vpn);
+export const add_vpn_config = (config: string, name: string) =>
+    send('POST', '/vpn-config', { config, name: name || null });
+export const remove_vpn_config = (host: string) =>
+    send('DELETE', `/vpn-config/${encodeURIComponent(host)}`);
+export async function get_locations(): Promise<VpnLocation[]> {
+    return JSON.parse(await req('GET', '/api/network/locations'));
+}
+
+/** Those that have all words in their name or country, ignoring accents */
+export function find_locations(locations: VpnLocation[], text: string): VpnLocation[] {
+    const plain = (s: string) =>
+        s
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .toLowerCase();
+    const words = plain(text).split(/\s+/).filter(Boolean);
+    return locations.filter(({ name, country }) => {
+        const all = plain(`${name} ${country}`);
+        return words.every((word) => all.includes(word));
+    });
+}
+export const set_firewall = (firewall: Firewall) => send('POST', '/firewall', firewall);
+export const keep_firewall = () => send('POST', '/firewall/keep');
+export const undo_firewall = () => send('POST', '/firewall/undo');
+
+/** Tells what's wrong with a WireGuard config file, or null if nothing is */
+export function config_problem(config: string): string | null {
+    if (/^\s*(client|remote\s+\S+|<ca>)\s*/m.test(config)) {
+        return 'This is an OpenVPN file. Download the WireGuard one instead.';
+    }
+    const has = (key: string, value: string) =>
+        new RegExp(`^\\s*${key}\\s*=\\s*${value}\\s*$`, 'im').test(config);
+    const key = '[A-Za-z0-9+/]{43}=';
+    if (!/^\s*\[Interface\]/im.test(config) || !/^\s*\[Peer\]/im.test(config)) {
+        return "This isn't a WireGuard config file.";
+    }
+    if (!has('PrivateKey', key)) return 'The private key is missing or incomplete.';
+    if (!has('PublicKey', key)) return "The server's public key is missing or incomplete.";
+    if (!has('Endpoint', '\\S+:\\d+')) return "The server's address is missing.";
+    if (!has('Address', '.+')) return 'Your address in the VPN is missing.';
+    return null;
+}
+
+/** Cleans up what somebody typed or pasted, or returns null if it's no site */
+export function parse_site(text: string): string | null {
+    const host = text
+        .trim()
+        .toLowerCase()
+        .replace(/^[a-z]+:\/\//, '')
+        .replace(/[/?#:].*$/, '')
+        .replace(/^(\*\.|www\.)/, '')
+        .replace(/\.$/, '');
+    const label = '[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?';
+    return new RegExp(`^(${label}\\.)+[a-z]([a-z0-9-]*[a-z0-9])$`).test(host) && host.length < 254
+        ? host
+        : null;
+}
+
+export function is_address(text: string): boolean {
+    const [ip, prefix, ...rest] = text.split('/');
+    const parts = ip.split('.');
+    return (
+        rest.length === 0 &&
+        parts.length === 4 &&
+        parts.every((part) => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255) &&
+        (prefix === undefined || (/^(0|[1-9]\d?)$/.test(prefix) && Number(prefix) <= 32))
+    );
+}
+
+export function is_port(text: string): boolean {
+    const found = /^([1-9]\d{0,4})(-([1-9]\d{0,4}))?$/.exec(text);
+    if (!found) return false;
+    const [first, last] = [Number(found[1]), Number(found[3] ?? found[1])];
+    return first <= last && last <= 65535;
+}
+
+const KNOWN_PORTS: Record<string, string> = {
+    '21': 'FTP',
+    '22': 'SSH',
+    '23': 'Telnet',
+    '25': 'Mail sending',
+    '53': 'DNS',
+    '80': 'Web, not encrypted',
+    '443': 'Web',
+    '445': 'Windows file sharing',
+    '3389': 'Remote desktop',
+};
+
+/** What a rule does, in a sentence */
+export function rule_text(rule: Rule, device_name: (mac: string) => string): string {
+    const who = rule.device === null ? 'Every device' : device_name(rule.device);
+    const protocol = rule.protocol === 'any' ? '' : ` ${rule.protocol.toUpperCase()}`;
+    const known = rule.port === null ? undefined : KNOWN_PORTS[rule.port];
+    let what = rule.protocol === 'any' ? 'anything' : `any${protocol}`;
+    if (rule.port !== null) {
+        const ports = rule.port.includes('-') ? 'ports' : 'port';
+        what = `${protocol.trim()} ${ports} ${rule.port}${known ? ` (${known})` : ''}`.trim();
+    }
+    const where = rule.address === null ? '' : ` at ${rule.address}`;
+    return `${who} → ${what}${where}`;
+}
+
+export function device_label(device: Device): string {
+    return device.name ?? `Unnamed device ${device.mac.slice(-5).toUpperCase()}`;
+}

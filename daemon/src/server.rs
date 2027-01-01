@@ -40,6 +40,7 @@ use crate::display::settings::{ScreenSettings, SettingsStore};
 use crate::display::traffic::{TrafficDetails, TrafficList};
 use crate::display::web::{Live, Map, Modes, Towers};
 use crate::gps::GpsData;
+use crate::network::NetworkControl;
 use crate::notifications::DEFAULT_NOTIFICATION_TIMEOUT;
 use crate::pcap::{generate_pcap_data, load_gps_records_for_entry};
 use crate::qmdl_store::{FileKind, RecordingStore, RecordingStoreError};
@@ -58,6 +59,8 @@ pub struct ServerState {
     pub screen_settings: SettingsStore,
     /// Only if the device's screen shows pages
     pub live_data: Option<SharedLiveData>,
+    /// Only on devices where the VPN and the firewall work
+    pub network: Option<Arc<NetworkControl>>,
     pub wifi_scan_lock: tokio::sync::Mutex<()>,
     pub gps_state: Arc<RwLock<Option<GpsData>>>,
     /// Whether the last message from OwnTracks was of no use
@@ -996,6 +999,7 @@ mod tests {
             wifi_status: Arc::new(RwLock::new(wifi_station::WifiStatus::default())),
             screen_settings: SettingsStore::load("/tmp/test_screen.json".into()),
             live_data: None,
+            network: None,
             wifi_scan_lock: tokio::sync::Mutex::new(()),
             gps_state: Arc::new(RwLock::new(None)),
             owntracks_failed: AtomicBool::new(false),

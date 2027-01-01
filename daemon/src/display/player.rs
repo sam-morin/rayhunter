@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::network::{NetworkControl, Request};
 use chrono::Timelike;
 use log::{info, warn};
 use rayhunter::analysis::analyzer::EventType;
@@ -24,7 +25,7 @@ use crate::display::live::{Disk, SharedLiveData, Surroundings};
 use crate::display::pages::{
     Page, SETTINGS_ROWS, SIZE, Warning, render, render_alert, render_marked, render_menu_hint,
     render_mode_set, render_modes, render_new_tower, render_settings, render_stealth_hint,
-    render_unusual_tower,
+    render_unusual_tower, render_vpn_menu, vpn_choices,
 };
 use crate::display::settings::{ScreenSettings, SettingsStore, StayOn};
 use crate::stats::DiskStats;
@@ -48,6 +49,7 @@ const NEW_TOWER_FOR: Duration = Duration::from_secs(6);
 const SETTINGS_FOR: Duration = Duration::from_secs(20);
 /// A mode is set this long after the last press
 const MODE_SETS_AFTER: Duration = Duration::from_secs(3);
+const VPN_MENU_FOR: Duration = Duration::from_secs(10);
 const MODE_SET_FOR: Duration = Duration::from_secs(2);
 const MARKED_FOR: Duration = Duration::from_secs(3);
 const POWER_HELD: Duration = Duration::from_secs(1);
@@ -74,6 +76,8 @@ enum View {
     /// Choosing a mode, with the number of the chosen one
     Modes(usize),
     ModeSet,
+    /// The switch of the VPN and its locations, with the number of the chosen row
+    Vpn(usize),
     /// Tells how to end the stealth mode
     StealthHint,
     /// Tells how to use the device's own menu, which shows once it's used
@@ -109,6 +113,11 @@ struct Player {
     /// The mode to set
     wants_mode: Option<usize>,
     mode_set_until: Option<Instant>,
+    /// How many rows the VPN's menu has, or 0 if it isn't set up
+    vpn_rows: usize,
+    chosen_vpn: Option<usize>,
+    /// The row to act on
+    wants_vpn: Option<usize>,
     marked_until: Option<Instant>,
     stealth_hint_until: Option<Instant>,
     /// Whether to leave an empty, dark screen to the device's own software
@@ -145,6 +154,9 @@ impl Player {
             chosen_mode: None,
             wants_mode: None,
             mode_set_until: None,
+            vpn_rows: 0,
+            chosen_vpn: None,
+            wants_vpn: None,
             marked_until: None,
             stealth_hint_until: None,
             must_blank: false,
@@ -188,6 +200,7 @@ impl Player {
         self.hint = hint;
         self.chosen_setting = None;
         self.chosen_mode = None;
+        self.chosen_vpn = None;
     }
 
     fn pressed(&mut self, event: KeyEvent, now: Instant) {
@@ -228,6 +241,7 @@ impl Player {
                         self.turned_off_by_user = true;
                         self.chosen_setting = None;
                         self.chosen_mode = None;
+                        self.chosen_vpn = None;
                     } else {
                         self.wake(now);
                     }
@@ -284,6 +298,7 @@ impl Player {
         self.stealth_hint_until = None;
         self.chosen_setting = None;
         self.chosen_mode = None;
+        self.chosen_vpn = None;
         self.aside_until = None;
         self.menu_down_at = None;
         self.power_down_at = None;
@@ -304,6 +319,8 @@ impl Player {
         self.last_used = now;
         if let Some(mode) = &mut self.chosen_mode {
             *mode = (*mode + 1) % (self.modes.0 + 1);
+        } else if let Some(row) = &mut self.chosen_vpn {
+            *row = (*row + 1) % self.vpn_rows.max(1);
         } else if let Some(row) = &mut self.chosen_setting {
             *row = (*row + 1) % SETTINGS_ROWS;
         } else {
@@ -328,6 +345,11 @@ impl Player {
             }
             return;
         }
+        if let Some(row) = self.chosen_vpn.take() {
+            self.wants_vpn = Some(row);
+            self.next_page_at = now + CHOSEN_FOR;
+            return;
+        }
         let Some(row) = self.chosen_setting else {
             match self.page {
                 Page::Settings => self.chosen_setting = Some(0),
@@ -335,6 +357,7 @@ impl Player {
                     self.wants_mark = true;
                     self.marked_until = Some(now + MARKED_FOR);
                 }
+                Page::Vpn if self.vpn_rows > 0 => self.chosen_vpn = Some(0),
                 _ => self.chosen_mode = Some(self.modes.1),
             }
             return;
@@ -427,10 +450,18 @@ impl Player {
                 return View::Modes(mode);
             }
             self.chosen_mode = None;
+            self.chosen_vpn = None;
             // the device's own menu only opens on purpose
             if mode < self.modes.0 && mode != self.modes.1 {
                 self.set_mode(mode, now);
             }
+        }
+        if let Some(row) = self.chosen_vpn {
+            if now.duration_since(self.last_used) < VPN_MENU_FOR && row < self.vpn_rows {
+                return View::Vpn(row);
+            }
+            self.chosen_vpn = None;
+            self.next_page_at = now + ROTATE_EVERY;
         }
         if let Some(until) = self.mode_set_until {
             if now < until {
@@ -588,6 +619,7 @@ pub struct PageSources {
     pub live: SharedLiveData,
     pub wifi: Arc<RwLock<WifiStatus>>,
     pub settings: SettingsStore,
+    pub network: Option<Arc<NetworkControl>>,
 }
 
 pub fn run_pages(
@@ -613,6 +645,7 @@ pub fn run_pages(
         live,
         wifi,
         settings,
+        network,
     } = sources;
     task_tracker.spawn(async move {
         let mut state = DisplayState::Paused;
@@ -646,6 +679,11 @@ pub fn run_pages(
                 player.set_settings(settings.get(), now);
             }
             around.wifi = wifi.read().await.clone();
+            if let Some(network) = &network {
+                around.vpn = network.screen();
+                let is_set_up = around.vpn.server.is_some();
+                player.vpn_rows = is_set_up as usize * (1 + vpn_choices(&around.vpn).len());
+            }
             let hour = rayhunter::clock::get_adjusted_now().hour();
             player.is_night = player.settings.night_mode.is_night(hour);
             {
@@ -673,6 +711,19 @@ pub fn run_pages(
             if std::mem::take(&mut player.wants_mark) {
                 let mark = live.lock().mark(now);
                 info!("bookmarked {mark:?}");
+            }
+            if let Some(row) = player.wants_vpn.take()
+                && let Some(network) = &network
+            {
+                let request = match row.checked_sub(1) {
+                    None => Some(Request::Toggle),
+                    Some(i) => vpn_choices(&around.vpn)
+                        .get(i)
+                        .map(|location| Request::Location(location.host.clone())),
+                };
+                if let Some(request) = request {
+                    network.request(request);
+                }
             }
             if let Some(index) = player.wants_mode.take() {
                 let places = &mut live.lock().places;
@@ -722,6 +773,7 @@ pub fn run_pages(
                     View::Marked => render_marked(&data),
                     View::Modes(mode) => render_modes(&data, mode),
                     View::ModeSet => render_mode_set(&data),
+                    View::Vpn(row) => render_vpn_menu(&data, row),
                     View::StealthHint => render_stealth_hint(),
                     View::MenuHint => render_menu_hint(),
                     View::Alert(event_type) => {
@@ -902,6 +954,28 @@ mod tests {
         assert_eq!(test.press(MENU, 100), View::Modes(0));
         assert_eq!(test.press(MENU, 800), View::ModeSet);
         assert_eq!(test.player.wants_mode, Some(0));
+    }
+
+    #[test]
+    fn test_vpn_menu() {
+        let mut test = Test::new();
+        test.player.settings.auto_flip = false;
+        test.player.page = Page::Vpn;
+        // without a VPN, it's the same as elsewhere
+        assert_eq!(test.press(MENU, 800), View::Modes(0));
+        test.wait(5_000);
+        test.player.vpn_rows = 3;
+        assert_eq!(test.press(MENU, 800), View::Vpn(0));
+        assert_eq!(test.press(MENU, 100), View::Vpn(1));
+        // waiting changes nothing
+        assert_eq!(test.wait(10_000), View::Page(Page::Vpn));
+        assert_eq!(test.player.wants_vpn, None);
+        test.press(MENU, 800);
+        for row in [1, 2, 0, 1] {
+            assert_eq!(test.press(MENU, 100), View::Vpn(row));
+        }
+        assert_eq!(test.press(MENU, 800), View::Page(Page::Vpn));
+        assert_eq!(test.player.wants_vpn, Some(1));
     }
 
     #[test]

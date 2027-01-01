@@ -1,0 +1,82 @@
+import { describe, expect, it } from 'vitest';
+import {
+    find_locations,
+    config_problem,
+    is_address,
+    is_port,
+    parse_site,
+    rule_text,
+    type Rule,
+} from './network';
+
+const KEY = `${'A'.repeat(43)}=`;
+const CONFIG = `[Interface]
+Address = 10.14.0.2/16
+PrivateKey = ${KEY}
+DNS = 162.252.172.57
+
+[Peer]
+PublicKey = ${KEY}
+AllowedIPs = 0.0.0.0/0
+Endpoint = vpn.example.com:51820
+`;
+
+describe('network', () => {
+    it('checks config files', () => {
+        expect(config_problem(CONFIG)).toBeNull();
+        expect(config_problem(CONFIG.replaceAll('\n', '\r\n'))).toBeNull();
+        expect(config_problem('client\nremote vpn.example.com 1194\n')).toContain('OpenVPN');
+        expect(config_problem('hello')).toContain("isn't a WireGuard");
+        expect(config_problem(CONFIG.replace('PrivateKey', '#'))).toContain('private key');
+        expect(config_problem(CONFIG.replace(':51820', ''))).toContain('address');
+    });
+
+    it('finds locations', () => {
+        const all = [
+            { host: 'a', name: 'New York', country: 'United States', load: 1 },
+            { host: 'b', name: 'S\u00e3o Paulo', country: 'Brazil', load: 1 },
+        ];
+        const find = (text: string) => find_locations(all, text).map(({ host }) => host);
+        expect(find('')).toEqual(['a', 'b']);
+        expect(find(' states new')).toEqual(['a']);
+        expect(find('sao')).toEqual(['b']);
+        expect(find('york brazil')).toEqual([]);
+    });
+
+    it('cleans up sites', () => {
+        expect(parse_site(' https://www.Example.com/a?b ')).toBe('example.com');
+        expect(parse_site('*.ads.example.co.uk')).toBe('ads.example.co.uk');
+        for (const bad of ['', 'localhost', 'a b.com', '1.2.3.4', 'x..com', "a';b.com"]) {
+            expect(parse_site(bad)).toBeNull();
+        }
+    });
+
+    it('checks addresses and ports', () => {
+        expect(['1.2.3.4', '10.0.0.0/8'].every(is_address)).toBe(true);
+        expect(['1.2.3', '256.1.1.1', '1.2.3.4/33', '1.2.3.4/', '01.2.3.4'].some(is_address)).toBe(
+            false
+        );
+        expect(['1', '443', '8000-8100', '65535'].every(is_port)).toBe(true);
+        expect(['0', '65536', '9-8', '80,443', ''].some(is_port)).toBe(false);
+    });
+
+    it('describes rules', () => {
+        const rule: Rule = {
+            is_on: true,
+            action: 'block',
+            device: 'aa',
+            address: null,
+            protocol: 'tcp',
+            port: '22',
+        };
+        const name = () => 'TV';
+        expect(rule_text(rule, name)).toBe('TV → TCP port 22 (SSH)');
+        expect(
+            rule_text(
+                { ...rule, device: null, port: null, protocol: 'any', address: '1.2.3.4' },
+                name
+            )
+        ).toBe('Every device → anything at 1.2.3.4');
+        expect(rule_text({ ...rule, port: null }, name)).toBe('TV → any TCP');
+    });
+});

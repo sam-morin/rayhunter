@@ -17,6 +17,8 @@ required-features = ["apidocs"]
 default = ["rustcrypto-tls"]
 rustcrypto-tls = ["reqwest/rustls-tls-webpki-roots-no-provider", "dep:rustls-rustcrypto"]
 pq-tls = ["reqwest/rustls-tls-webpki-roots-no-provider", "dep:rustls-post-quantum"]
+# The VPN for devices on the hotspot. Needs a C compiler for the target.
+vpn = ["dep:boringtun"]
 apidocs = ["dep:utoipa", "wifi-station/utoipa"]
 
 [dependencies]
@@ -54,6 +56,7 @@ async-trait = "0.1.88"
 # https://github.com/juhaku/utoipa/pull/1539 as soon as it lands.
 utoipa = { version = "5.4.0", features = ["repr"], optional = true }
 url = "2.5.4"
+boringtun = { version = "0.7.1", default-features = false, optional = true }
 
 [dev-dependencies]
 reqwest = { version = "0.12.20", default-features = false, features = ["gzip"] }

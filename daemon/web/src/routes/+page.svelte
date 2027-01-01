@@ -30,6 +30,7 @@
     import LiveTab from '$lib/components/LiveTab.svelte';
     import LogView from '$lib/components/LogView.svelte';
     import MapTab from '$lib/components/MapTab.svelte';
+    import NetworkTab from '$lib/components/NetworkTab.svelte';
     import NoDiagMessagesAlert from '$lib/components/NoDiagMessagesAlert.svelte';
     import RecordingsTab from '$lib/components/RecordingsTab.svelte';
     import ThemeToggle from '$lib/components/ThemeToggle.svelte';
@@ -51,6 +52,11 @@
             id: 'towers',
             label: 'Towers',
             icon: 'M12 10v11M8 21l4-11 4 11M7.5 4.5a6 6 0 0 0 0 8M16.5 4.5a6 6 0 0 1 0 8M4.5 2a10 10 0 0 0 0 13M19.5 2a10 10 0 0 1 0 13',
+        },
+        {
+            id: 'network',
+            label: 'Network',
+            icon: 'M12 3l8 3v6c0 4.5-3.3 8-8 9-4.7-1-8-4.5-8-9V6l8-3ZM8.5 12l2.5 2.5 4.5-5',
         },
         {
             id: 'settings',
@@ -240,6 +246,8 @@
             <MapTab uses_location={config?.gps_mode === GpsMode.Api} />
         {:else if tab === 'towers'}
             <TowersTab {towers} {marks} />
+        {:else if tab === 'network'}
+            <NetworkTab />
         {/if}
         <!-- stays, so that switching tabs doesn't lose changes -->
         <ConfigForm shown={tab === 'settings'} />

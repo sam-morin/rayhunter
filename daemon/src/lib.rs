@@ -11,6 +11,7 @@ pub mod http_client;
 pub mod key_input;
 pub mod log_limit;
 pub mod measurements;
+pub mod network;
 pub mod notifications;
 pub mod pcap;
 pub mod place_scan;
@@ -57,6 +58,14 @@ use utoipa::OpenApi;
         server::get_live,
         server::get_encounters,
         server::get_modes,
+        network::api::get_network,
+        network::api::set_vpn,
+        network::api::add_vpn_config,
+        network::api::remove_vpn_config,
+        network::api::get_locations,
+        network::api::set_firewall,
+        network::api::keep_firewall,
+        network::api::undo_firewall,
         server::get_map,
         server::clear_map,
         server::set_mode,

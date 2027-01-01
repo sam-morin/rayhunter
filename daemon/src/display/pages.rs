@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use crate::network::VpnInfo;
 use embedded_graphics::{
     mono_font::{
         MonoFont, MonoTextStyle,
@@ -30,7 +31,7 @@ use crate::display::settings::{ScreenSettings, Theme};
 mod extra;
 pub use extra::{
     SETTINGS_ROWS, render_marked, render_mode_set, render_modes, render_new_tower, render_settings,
-    render_stealth_hint, render_unusual_tower,
+    render_stealth_hint, render_unusual_tower, render_vpn_menu, vpn_choices,
 };
 
 pub const SIZE: u32 = 128;
@@ -70,12 +71,13 @@ pub enum Page {
     Warnings,
     Storage,
     Network,
+    Vpn,
     Qr,
     Settings,
 }
 
 impl Page {
-    pub const ALL: [Page; 15] = [
+    pub const ALL: [Page; 16] = [
         Page::Home,
         Page::Score,
         Page::Tower,
@@ -89,6 +91,7 @@ impl Page {
         Page::Warnings,
         Page::Storage,
         Page::Network,
+        Page::Vpn,
         Page::Qr,
         Page::Settings,
     ];
@@ -102,7 +105,7 @@ impl Page {
     pub fn next_automatic(self) -> Page {
         let next = self.next();
         match next {
-            Page::Hunt | Page::Storage | Page::Network | Page::Qr | Page::Settings => {
+            Page::Hunt | Page::Storage | Page::Network | Page::Vpn | Page::Qr | Page::Settings => {
                 next.next_automatic()
             }
             _ => next,
@@ -174,6 +177,7 @@ pub struct ScreenData {
     /// Latest visit first
     pub latest_towers: Vec<SeenTower>,
     pub wifi: WifiStatus,
+    pub vpn: VpnInfo,
     /// Of the web page
     pub port: u16,
     pub settings: ScreenSettings,
@@ -589,6 +593,7 @@ pub fn render(page: Page, data: &ScreenData, frame: u32) -> Canvas {
         Page::Warnings => warnings(&mut canvas, data),
         Page::Storage => extra::storage(&mut canvas, data),
         Page::Network => extra::network(&mut canvas, data),
+        Page::Vpn => extra::vpn(&mut canvas, data),
         Page::Qr => {
             extra::qr(&mut canvas, data);
             canvas.dots(page);
@@ -835,12 +840,20 @@ pub fn save_preview(name: &str, canvas: &Canvas) {
 mod tests {
     use super::*;
     use crate::display::score::{Reason, Sign};
+    use crate::network::{Favorite, VpnState};
 
     fn warning(event_type: EventType, time: &str, message: &str) -> Warning {
         Warning {
             event_type,
             time: time.to_string(),
             message: message.to_string(),
+        }
+    }
+
+    fn favorite(name: &str) -> Favorite {
+        Favorite {
+            host: format!("{name}.example.com"),
+            name: name.to_string(),
         }
     }
 
@@ -890,6 +903,21 @@ mod tests {
                 ssid: Some("My home Wi-Fi".to_string()),
                 ip: Some("192.168.1.196".to_string()),
                 ..Default::default()
+            },
+            vpn: VpnInfo {
+                is_on: true,
+                kill_switch: true,
+                state: VpnState::Connected,
+                server: Some(favorite("New York")),
+                files: vec![favorite("New York"), favorite("US-FREE#12")],
+                can_pick_location: true,
+                favorites: ["New York", "Chicago", "London", "Frankfurt"]
+                    .map(favorite)
+                    .to_vec(),
+                connected_secs: Some(15_120),
+                down_bytes: 1_376_281_725,
+                up_bytes: 108_892_620,
+                error: None,
             },
             port: 8080,
             settings: ScreenSettings::default(),
@@ -1012,6 +1040,7 @@ mod tests {
             collected: 0,
             latest_towers: vec![],
             wifi: WifiStatus::default(),
+            vpn: VpnInfo::default(),
             storage: None,
             today: Today::default(),
             dropouts: vec![],
@@ -1106,6 +1135,20 @@ mod tests {
         save("place", render(Page::Place, &sample(), 0));
         save("place-learning", render(Page::Place, &alarmed(), 0));
         save("place-none", render(Page::Place, &empty(), 0));
+        save("vpn", render(Page::Vpn, &sample(), 0));
+        save("vpn-none", render(Page::Vpn, &empty(), 0));
+        save("vpn-menu", render_vpn_menu(&sample(), 2));
+        for (name, state) in [
+            ("vpn-off", VpnState::Off),
+            ("vpn-connecting", VpnState::Connecting),
+            ("vpn-failed", VpnState::Failed),
+        ] {
+            let mut data = sample();
+            data.vpn.state = state;
+            data.vpn.is_on = state != VpnState::Off;
+            data.vpn.connected_secs = None;
+            save(name, render(Page::Vpn, &data, 0));
+        }
         let mut picking = sample();
         picking.modes.insert(0, Mode::Auto);
         save("modes", render_modes(&picking, 2));
