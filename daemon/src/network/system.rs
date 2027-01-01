@@ -44,6 +44,28 @@ pub struct System {
     pub fake: Option<super::tests::Fake>,
 }
 
+/// The subnet in the output of `ip -o addr`
+fn subnet(output: &str) -> Option<String> {
+    let mut parts = output.split_whitespace().skip_while(|part| *part != "inet");
+    let (address, bits) = parts.nth(1)?.split_once('/')?;
+    let (address, bits): (Ipv4Addr, u32) = (address.parse().ok()?, bits.parse().ok()?);
+    let mask = u32::MAX.checked_shl(32_u32.checked_sub(bits)?).unwrap_or(0);
+    Some(format!(
+        "{}/{bits}",
+        Ipv4Addr::from(u32::from(address) & mask)
+    ))
+}
+
+#[test]
+fn test_subnet() {
+    let of = |address: &str| subnet(&format!("8: bridge0    inet {address} brd x"));
+    assert_eq!(of("192.168.1.1/24").unwrap(), "192.168.1.0/24");
+    assert_eq!(of("10.1.255.3/20").unwrap(), "10.1.240.0/20");
+    assert_eq!(of("10.1.2.3/32").unwrap(), "10.1.2.3/32");
+    assert_eq!(of("10.1.2.3/33"), None);
+    assert_eq!(subnet(""), None);
+}
+
 impl System {
     async fn run(&self, program: &str, args: &str) -> Result<String, String> {
         self.run_with(program, args, "").await
@@ -170,7 +192,27 @@ impl System {
                 }
             }
         }
-        !uses_vpn || self.is_way_out_closed().await
+        !uses_vpn || (self.is_way_out_closed().await && self.knows_hotspot_route().await)
+    }
+
+    async fn knows_hotspot_route(&self) -> bool {
+        let args = format!("route show table {TABLE}");
+        let routes = self.run("ip", &args).await.unwrap_or_default();
+        let to = format!(" dev {HOTSPOT} ");
+        routes.lines().any(|l| format!("{l} ").contains(&to))
+    }
+
+    /// The device answers ARP requests of the hotspot's devices for every
+    /// address that it would send elsewhere (`proxy_arp`). Without this route,
+    /// that's also the address that a phone has just got, which it then takes
+    /// for a conflict and gives back, over and over.
+    async fn keep_hotspot_inside(&self) -> Result<(), String> {
+        let output = self
+            .run("ip", &format!("-4 -o addr show dev {HOTSPOT}"))
+            .await?;
+        let subnet = subnet(&output).ok_or("the hotspot has no address")?;
+        let route = format!("route replace {subnet} dev {HOTSPOT} table {TABLE}");
+        self.run("ip", &route).await.map(|_| ())
     }
 
     pub async fn remove_all(&self) {
@@ -211,6 +253,10 @@ impl System {
                 let _ = self.run("ip", &format!("rule del {rule}")).await;
                 self.run("ip", &format!("rule add {rule}")).await?;
             }
+        }
+        // the way out is closed, even if this doesn't work
+        if let Err(e) = self.keep_hotspot_inside().await {
+            warn!("phones may not get an address: {e}");
         }
         Ok(())
     }

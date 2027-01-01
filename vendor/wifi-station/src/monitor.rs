@@ -245,6 +245,8 @@ pub fn run_wifi_client(
                         }
                     }
 
+                    client.look_for_2_4_ghz().await;
+
                     if client.gateway_lost().await {
                         warn!("gateway stopped answering, reconnecting");
                         {

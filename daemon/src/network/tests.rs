@@ -50,6 +50,17 @@ impl Fake {
             "-4 -o addr show dev rhvpn0" => {
                 return Ok("9: rhvpn0    inet 10.14.0.2/32 scope global".to_string());
             }
+            "route show table 777" => {
+                let is_there = state.present.contains("hotspot route");
+                let route = "192.168.1.0/24 dev bridge0  scope link \n";
+                return Ok(if is_there { route } else { "" }.to_string());
+            }
+            "route replace 192.168.1.0/24 dev bridge0 table 777" => {
+                state.present.insert("hotspot route".to_string());
+            }
+            "route flush table 777" => {
+                state.present.remove("hotspot route");
+            }
             "rule show" => {
                 let is_there = state.present.contains("rule");
                 let rule = "1000:\tfrom all iif bridge0 lookup 777 \n\
@@ -270,6 +281,12 @@ async fn test_kill_switch() {
     // closed before anything else happens
     assert!(position("unreachable default") < position("rmmod"));
     assert!(position("rule add iif bridge0") < position("tunnel open"));
+    // phones can keep their addresses, also if the device removes the route
+    assert!(fake.has("hotspot route"));
+    fake.0.lock().unwrap().present.remove("hotspot route");
+    control.inner.lock().await.checked_at = None;
+    control.tick().await;
+    assert!(fake.has("hotspot route"));
     let v6 = &log[position("ip6tables-restore")];
     assert!(v6.contains("-A RH_PRE -j DROP\n"));
     // no DNS around the tunnel

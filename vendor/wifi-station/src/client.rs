@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use log::{info, warn};
@@ -37,6 +37,10 @@ pub(crate) struct WifiClient {
     pub(crate) dhcp_lease_path: String,
     pub(crate) wpa_conf_path: String,
     pub(crate) prefer_2_4_ghz: bool,
+    /// Whether wpa_supplicant has the configuration for that
+    knows_preference: bool,
+    looked_for_2_4_ghz_at: Option<Instant>,
+    looks_for_2_4_ghz: u32,
     pub(crate) ctrl_interface: String,
     pub(crate) iw_bin: String,
     pub(crate) udhcpc_bin: String,
@@ -47,6 +51,19 @@ const PREFERRING_CONF_PATH: &str = "/tmp/rayhunter-wpa.conf";
 /// How many seconds to only look on 2.4 GHz. It takes about 9 to find it.
 const PREFER_FOR: u32 = 15;
 const JOIN_WITHIN: u32 = 30;
+
+/// How long to wait before looking for 2.4 GHz again. Each time takes the radio
+/// away for some seconds.
+fn look_again_after(looks: u32) -> Duration {
+    Duration::from_secs(if looks < 5 { 60 } else { 600 })
+}
+
+/// From the output of `wpa_cli status`. There's none while it isn't connected.
+fn is_on_5_ghz(status: &str) -> bool {
+    let value = |key| status.lines().find_map(|line| line.strip_prefix(key));
+    value("wpa_state=") == Some("COMPLETED")
+        && value("freq=").is_some_and(|mhz| mhz.parse().is_ok_and(|mhz: u32| mhz > 3000))
+}
 
 impl WifiClient {
     pub(crate) fn new(dns_servers: Vec<String>, config: &WifiConfig) -> Self {
@@ -80,6 +97,9 @@ impl WifiClient {
                 .clone()
                 .unwrap_or_else(|| DEFAULT_DHCP_LEASE_PATH.to_string()),
             prefer_2_4_ghz: config.prefer_2_4_ghz,
+            knows_preference: false,
+            looked_for_2_4_ghz_at: None,
+            looks_for_2_4_ghz: 0,
             ctrl_interface: config
                 .ctrl_interface
                 .clone()
@@ -240,6 +260,9 @@ impl WifiClient {
             .await;
         sleep(Duration::from_millis(500)).await;
 
+        self.knows_preference = false;
+        self.looked_for_2_4_ghz_at = Some(Instant::now());
+        self.looks_for_2_4_ghz = 0;
         let has_joined = match self.join_preferring_2_4_ghz().await {
             Some(has_joined) => has_joined,
             None => {
@@ -307,6 +330,7 @@ impl WifiClient {
             }
             return None;
         }
+        self.knows_preference = true;
         if has_joined {
             return Some(true);
         }
@@ -315,17 +339,49 @@ impl WifiClient {
     }
 
     async fn allow_any_band(&self) -> Result<()> {
-        let command = Command::new("wpa_cli")
-            .args(["-p", &self.ctrl_interface, "-i", &self.iface])
-            .args(["enable_network", ANY_BAND])
-            .kill_on_drop(true)
-            .output();
-        let output = tokio::time::timeout(Duration::from_secs(5), command).await??;
-        let answer = String::from_utf8_lossy(&output.stdout);
+        let answer = self.wpa_cli(&["enable_network", ANY_BAND]).await?;
         if answer.trim() != "OK" {
             bail!("wpa_cli answered {:?}", answer.trim());
         }
         Ok(())
+    }
+
+    async fn wpa_cli(&self, args: &[&str]) -> Result<String> {
+        let command = Command::new("wpa_cli")
+            .args(["-p", &self.ctrl_interface, "-i", &self.iface])
+            .args(args)
+            .kill_on_drop(true)
+            .output();
+        let output = tokio::time::timeout(Duration::from_secs(5), command).await??;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// The first look may have missed it, or it was out of reach. After a scan,
+    /// wpa_supplicant goes to the network with the highest priority by itself,
+    /// which is the one on 2.4 GHz.
+    pub(crate) async fn look_for_2_4_ghz(&mut self) {
+        let wait = look_again_after(self.looks_for_2_4_ghz);
+        if !self.knows_preference
+            || self
+                .looked_for_2_4_ghz_at
+                .is_some_and(|at| at.elapsed() < wait)
+        {
+            return;
+        }
+        self.looked_for_2_4_ghz_at = Some(Instant::now());
+        match self.wpa_cli(&["status"]).await {
+            Ok(status) if is_on_5_ghz(&status) => {}
+            Ok(_) => {
+                self.looks_for_2_4_ghz = 0;
+                return;
+            }
+            Err(e) => return warn!("couldn't ask for the band: {e}"),
+        }
+        self.looks_for_2_4_ghz += 1;
+        info!("on 5 GHz, looking for the network on 2.4 GHz");
+        if let Err(e) = self.wpa_cli(&["scan"]).await {
+            warn!("couldn't look for it: {e}");
+        }
     }
 
     async fn wait_for_association(&self, secs: u32) -> bool {
@@ -445,5 +501,21 @@ impl WifiClient {
             (Some(a), Some(b)) => b > a,
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_looks_for_2_4_ghz() {
+        let on =
+            |mhz| format!("bssid=02:00:00:00:00:01\nfreq={mhz}\nssid=x\nwpa_state=COMPLETED\n");
+        assert!(is_on_5_ghz(&on(5745)));
+        assert!(!is_on_5_ghz(&on(2437)));
+        assert!(!is_on_5_ghz("wpa_state=SCANNING\n"));
+        assert!(!is_on_5_ghz(&on(5745).replace("COMPLETED", "ASSOCIATING")));
+        assert!(look_again_after(0) < look_again_after(5));
     }
 }
