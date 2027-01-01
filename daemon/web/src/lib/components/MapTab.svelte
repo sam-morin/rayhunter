@@ -67,9 +67,9 @@
 
     $effect(() => {
         try {
-            has_streets = localStorage.getItem(STREETS_KEY) === 'on';
+            has_streets = localStorage.getItem(STREETS_KEY) !== 'off';
         } catch {
-            // only isn't remembered then
+            has_streets = true;
         }
         const root = document.documentElement;
         const read = () => (is_dark = root.dataset.theme === 'dark');
