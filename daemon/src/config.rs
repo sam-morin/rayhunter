@@ -209,6 +209,8 @@ impl Config {
             udhcpc_bin: resolve_bin("udhcpc"),
             crash_log_dir: Some("/data/rayhunter/crash-logs".into()),
             wakelock_name: Some("rayhunter".into()),
+            // where the hotspot can use the same channel
+            prefer_2_4_ghz: self.device == Device::Orbic,
         }
     }
 }

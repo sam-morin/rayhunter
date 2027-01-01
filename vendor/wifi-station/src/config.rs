@@ -71,6 +71,41 @@ pub fn format_wpa_conf(
     }
 }
 
+/// The number that wpa_supplicant gives the second network
+pub(crate) const ANY_BAND: &str = "1";
+
+/// Puts a copy of the network first that only allows 2.4 GHz. wpa_supplicant
+/// takes the one with the highest priority that it can find.
+///
+/// The original is [`ANY_BAND`], and disabled: the first scan often misses
+/// networks, so it would be taken too soon.
+pub(crate) fn prefer_2_4_ghz(conf: &str) -> Option<String> {
+    const START: &str = "network={\n";
+    let (head, network) = conf.split_once(START)?;
+    let channels: Vec<String> = (0..11).map(|i| (2412 + 5 * i).to_string()).collect();
+    let channels = channels.join(" ");
+    Some(format!(
+        "{head}{START}    priority=1\n    freq_list={channels}\n{network}{START}    disabled=1\n{network}"
+    ))
+}
+
+/// Writes what wpa_supplicant is to read. Only root can read it, as it has the
+/// password. Returns whether the preference is in it.
+pub(crate) fn write_preferring_2_4_ghz(from: &str, to: &str) -> std::io::Result<bool> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let conf = std::fs::read_to_string(from)?;
+    let Some(conf) = prefer_2_4_ghz(&conf) else {
+        return Ok(false);
+    };
+    let _ = std::fs::remove_file(to);
+    let mut options = std::fs::File::options();
+    let mut file = options.write(true).create_new(true).mode(0o600).open(to)?;
+    file.write_all(conf.as_bytes())?;
+    Ok(true)
+}
+
 /// Read the SSID and security type from a wpa_supplicant configuration file.
 /// Returns None if the file doesn't exist or has no ssid line.
 pub fn read_network_from_wpa_conf(path: &str) -> Option<(String, SecurityType)> {

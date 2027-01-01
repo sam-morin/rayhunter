@@ -11,3 +11,5 @@ Upstream: <https://github.com/BeigeBox/wifi-station>
 - The monitor restores missing routes, and reconnects if a gateway that used to
   answer pings stops doing so. Counting packets misses this, since broadcasts
   keep the counters moving.
+- `prefer_2_4_ghz` joins a network on 5 GHz only if it isn't on 2.4 GHz, so that
+  the hotspot can use the same channel.

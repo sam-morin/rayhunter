@@ -48,6 +48,9 @@ const SETTLE_FOR: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_secs(1);
 /// The device's own software may replace rules, such as when it connects
 const CHECK_EVERY: Duration = Duration::from_secs(5);
+const CHECK_CHANNEL_EVERY: Duration = Duration::from_secs(30);
+/// Devices on the hotspot have to join again each time
+const MOVE_HOTSPOT_AFTER: Duration = Duration::from_secs(10 * 60);
 const DEVICES_FOR: Duration = Duration::from_secs(3);
 const LOCATIONS_FOR: Duration = Duration::from_secs(60 * 60);
 const LOCATIONS_URL: &str = "https://api.surfshark.com/v4/server/clusters/generic";
@@ -345,6 +348,9 @@ struct Inner {
     restart_hotspot: bool,
     /// Whether we changed it, which the device's own software doesn't know
     watch_hotspot: bool,
+    channel_checked_at: Option<Instant>,
+    /// When the hotspot last went to another channel, or tried to
+    moved_hotspot_at: Option<Instant>,
 }
 
 /// From the buttons of the device
@@ -654,6 +660,37 @@ impl Inner {
         self.guests.checked_at = None;
     }
 
+    /// Puts the hotspot on the channel of the network that the device joined.
+    /// There's only one radio, which otherwise hops between the two all the
+    /// time. That makes both slow.
+    async fn follow_joined_channel(&mut self) {
+        let is_recent = |at: Option<Instant>, time| at.is_some_and(|at| at.elapsed() < time);
+        if is_recent(self.channel_checked_at, CHECK_CHANNEL_EVERY)
+            || is_recent(self.moved_hotspot_at, MOVE_HOTSPOT_AFTER)
+        {
+            return;
+        }
+        self.channel_checked_at = Some(Instant::now());
+        let Some(wanted) = self.system.joined_channel().await else {
+            return;
+        };
+        // while the hotspot starts, there's no channel
+        let Some(now) = self.system.hotspot_channel().await else {
+            return;
+        };
+        if now == wanted {
+            return;
+        }
+        info!("moving the hotspot from channel {now} to {wanted}, like the Wi-Fi network");
+        // they use the same radio
+        self.stop_guests().await;
+        if let Err(e) = self.system.move_hotspot(wanted).await {
+            warn!("couldn't move the hotspot: {e}");
+        }
+        self.moved_hotspot_at = Some(Instant::now());
+        self.guests.checked_at = None;
+    }
+
     async fn read_hotspot_name(&mut self) {
         if let Some(now) = self.system.hotspot_credentials().await {
             self.hotspot_name = now.name;
@@ -858,6 +895,8 @@ impl NetworkControl {
             old_hotspot,
             restart_hotspot: false,
             watch_hotspot: false,
+            channel_checked_at: None,
+            moved_hotspot_at: None,
         };
         inner.start_dns();
         let control = NetworkControl {
@@ -890,6 +929,8 @@ impl NetworkControl {
         let mut inner = self.inner.lock().await;
         let until = Instant::now() + wait;
         inner.guests_wait_until = inner.guests_wait_until.map(|at| at.min(until));
+        // before guests start
+        inner.channel_checked_at = None;
         true
     }
 
@@ -907,6 +948,7 @@ impl NetworkControl {
             }
         }
         inner.apply_hotspot().await;
+        inner.follow_joined_channel().await;
         inner.apply().await;
         if inner.guests.channel.is_some() {
             inner.read_guests().await;

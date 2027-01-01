@@ -108,6 +108,8 @@ pub struct WifiConfig {
     pub udhcpc_bin: Option<String>,
     pub crash_log_dir: Option<String>,
     pub wakelock_name: Option<String>,
+    /// Only join on 5 GHz if the network isn't on 2.4 GHz
+    pub prefer_2_4_ghz: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -414,6 +416,34 @@ BSS 77:88:99:aa:bb:cc(on wlan1)
         assert!(conf.contains("psk=\"mypassword\""));
         assert!(conf.contains("key_mgmt=WPA-PSK"));
         assert!(conf.starts_with("ctrl_interface=/var/run/wpa_supplicant\n"));
+    }
+
+    #[test]
+    fn test_prefer_2_4_ghz() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("a"), dir.path().join("b"));
+        let (from, to) = (from.to_str().unwrap(), to.to_str().unwrap());
+        for security in [SecurityType::WpaPsk, SecurityType::Sae] {
+            let conf = format_wpa_conf("network={", "pass}word", None, security);
+            std::fs::write(from, &conf).unwrap();
+            assert!(config::write_preferring_2_4_ghz(from, to).unwrap());
+            let both = std::fs::read_to_string(to).unwrap();
+            let (head, network) = conf.split_once("network={\n").unwrap();
+            let (first, second) = both.split_at(both.len() - network.len());
+            assert_eq!(second, network);
+            let added: Vec<_> = first.lines().filter(|l| !conf.contains(l)).collect();
+            assert_eq!(added[0], "    priority=1");
+            assert!(added[1].starts_with("    freq_list=2412 ") && added[1].ends_with(" 2462"));
+            // the last one allows everything, but only later
+            assert_eq!(added[2..], ["    disabled=1"]);
+            assert!(first.ends_with("}\nnetwork={\n    disabled=1\n"));
+            assert!(first.starts_with(head));
+            assert_eq!(read_network_from_wpa_conf(to).unwrap().1, security);
+            assert_eq!(std::fs::read_to_string(from).unwrap(), conf);
+        }
+        // one that we didn't write
+        std::fs::write(from, "ctrl_interface=x\n").unwrap();
+        assert!(!config::write_preferring_2_4_ghz(from, to).unwrap());
     }
 
     #[test]

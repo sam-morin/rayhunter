@@ -2,10 +2,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use log::info;
+use log::{info, warn};
 use tokio::process::{Child, Command};
 use tokio::time::sleep;
 
+use crate::config::{ANY_BAND, write_preferring_2_4_ghz};
 use crate::{
     DEFAULT_CRASH_LOG_DIR, DEFAULT_DHCP_LEASE_PATH, DEFAULT_IW_BIN, DEFAULT_UDHCPC_HOOK_PATH,
     DEFAULT_WPA_BIN, DEFAULT_WPA_CONF_PATH, ERR_CREATE_STA, HOSTAPD_CONF, STA_IFACE,
@@ -35,10 +36,17 @@ pub(crate) struct WifiClient {
     pub(crate) udhcpc_hook_path: String,
     pub(crate) dhcp_lease_path: String,
     pub(crate) wpa_conf_path: String,
+    pub(crate) prefer_2_4_ghz: bool,
+    pub(crate) ctrl_interface: String,
     pub(crate) iw_bin: String,
     pub(crate) udhcpc_bin: String,
     pub(crate) crash_log_dir: String,
 }
+
+const PREFERRING_CONF_PATH: &str = "/tmp/rayhunter-wpa.conf";
+/// How many seconds to only look on 2.4 GHz. It takes about 9 to find it.
+const PREFER_FOR: u32 = 15;
+const JOIN_WITHIN: u32 = 30;
 
 impl WifiClient {
     pub(crate) fn new(dns_servers: Vec<String>, config: &WifiConfig) -> Self {
@@ -71,6 +79,11 @@ impl WifiClient {
                 .dhcp_lease_path
                 .clone()
                 .unwrap_or_else(|| DEFAULT_DHCP_LEASE_PATH.to_string()),
+            prefer_2_4_ghz: config.prefer_2_4_ghz,
+            ctrl_interface: config
+                .ctrl_interface
+                .clone()
+                .unwrap_or_else(|| "/var/run/wpa_supplicant".to_string()),
             wpa_conf_path: config
                 .wpa_conf_path
                 .clone()
@@ -218,8 +231,6 @@ impl WifiClient {
     }
 
     pub(crate) async fn start_wpa_supplicant(&mut self) -> Result<()> {
-        use std::process::Stdio;
-
         // Kill any stale wpa_supplicant from a previous daemon run.
         // Use killall instead of pkill -f: older busybox (e.g. Moxee v1.23.2)
         // silently fails with pkill -f regex patterns.
@@ -229,13 +240,14 @@ impl WifiClient {
             .await;
         sleep(Duration::from_millis(500)).await;
 
-        let child = Command::new(&self.wpa_bin)
-            .args(["-i", &self.iface, "-Dnl80211", "-c", &self.wpa_conf_path])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        self.wpa_child = Some(child);
-        if self.wait_for_association().await.is_ok() {
+        let has_joined = match self.join_preferring_2_4_ghz().await {
+            Some(has_joined) => has_joined,
+            None => {
+                self.spawn_wpa_supplicant(&self.wpa_conf_path.clone())?;
+                self.wait_for_association(JOIN_WITHIN).await
+            }
+        };
+        if has_joined {
             return Ok(());
         }
 
@@ -258,18 +270,76 @@ impl WifiClient {
         bail!("wpa_supplicant did not associate within 30s");
     }
 
-    async fn wait_for_association(&self) -> Result<()> {
+    fn spawn_wpa_supplicant(&mut self, conf: &str) -> Result<()> {
+        use std::process::Stdio;
+
+        let child = Command::new(&self.wpa_bin)
+            .args(["-i", &self.iface, "-Dnl80211", "-c", conf])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        self.wpa_child = Some(child);
+        Ok(())
+    }
+
+    /// Returns nothing if it isn't wanted or doesn't work. wpa_supplicant isn't
+    /// running then.
+    async fn join_preferring_2_4_ghz(&mut self) -> Option<bool> {
+        if !self.prefer_2_4_ghz {
+            return None;
+        }
+        match write_preferring_2_4_ghz(&self.wpa_conf_path, PREFERRING_CONF_PATH) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => {
+                warn!("can't prefer 2.4 GHz: {e}");
+                return None;
+            }
+        }
+        self.spawn_wpa_supplicant(PREFERRING_CONF_PATH).ok()?;
+        let has_joined = self.wait_for_association(PREFER_FOR).await;
+        // also once it has joined, for when that one goes away
+        if let Err(e) = self.allow_any_band().await {
+            warn!("can't allow all bands, so not preferring 2.4 GHz: {e}");
+            if let Some(mut child) = self.wpa_child.take() {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+            return None;
+        }
+        if has_joined {
+            return Some(true);
+        }
+        info!("the network isn't on 2.4 GHz, allowing all bands");
+        Some(self.wait_for_association(JOIN_WITHIN).await)
+    }
+
+    async fn allow_any_band(&self) -> Result<()> {
+        let command = Command::new("wpa_cli")
+            .args(["-p", &self.ctrl_interface, "-i", &self.iface])
+            .args(["enable_network", ANY_BAND])
+            .kill_on_drop(true)
+            .output();
+        let output = tokio::time::timeout(Duration::from_secs(5), command).await??;
+        let answer = String::from_utf8_lossy(&output.stdout);
+        if answer.trim() != "OK" {
+            bail!("wpa_cli answered {:?}", answer.trim());
+        }
+        Ok(())
+    }
+
+    async fn wait_for_association(&self, secs: u32) -> bool {
         let operstate_path = format!("/sys/class/net/{}/operstate", self.iface);
-        for i in 0..30 {
+        for i in 0..secs {
             if let Ok(state) = tokio::fs::read_to_string(&operstate_path).await
                 && state.trim() == "up"
             {
                 info!("wpa_supplicant associated after {}s", i + 1);
-                return Ok(());
+                return true;
             }
             sleep(Duration::from_secs(1)).await;
         }
-        bail!("wpa_supplicant did not associate within 30s");
+        false
     }
 
     pub(crate) async fn start_dhcp(&mut self) -> Result<()> {

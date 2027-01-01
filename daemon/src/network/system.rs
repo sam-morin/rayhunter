@@ -33,6 +33,8 @@ const GUEST_PID: &str = "/tmp/rhguest-hostapd.pid";
 const GUEST_DHCP_CONFIG: &str = "/tmp/rhguest-dnsmasq.conf";
 const GUEST_DHCP_PID: &str = "/tmp/rhguest-dnsmasq.pid";
 const GUEST_LEASES: &str = "/tmp/rhguest.leases";
+/// Twice a second
+const HOTSPOT_TRIES: u32 = if cfg!(test) { 1 } else { 20 };
 const PATIENCE: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
@@ -377,10 +379,41 @@ impl System {
         let config = self.read(WIFI_CONFIG).await;
         let config =
             hotspot::change_config(&config, &wanted).ok_or("the Wi-Fi config looks different")?;
-        self.write(WIFI_CONFIG, &config).await?;
+        self.start_hotspot(&config).await
+    }
+
+    async fn start_hotspot(&self, config: &str) -> Result<(), String> {
+        self.write(WIFI_CONFIG, config).await?;
         self.stop(WIFI_PID).await;
         let args = format!("-B {WIFI_CONFIG} -P {WIFI_PID}");
         self.run("hostapd", &args).await.map(|_| ())
+    }
+
+    /// The 2.4 GHz channel of the network that the device joined
+    pub async fn joined_channel(&self) -> Option<u8> {
+        let args = format!("dev {} link", wifi_station::STA_IFACE);
+        hotspot::joined_channel(&self.run("iw", &args).await.ok()?)
+    }
+
+    /// Starts the hotspot's Wi-Fi on another channel. If that doesn't work, it
+    /// goes back to the old one.
+    pub async fn move_hotspot(&self, channel: u8) -> Result<(), String> {
+        let old = self.read(WIFI_CONFIG).await;
+        let new =
+            hotspot::change_channel(&old, channel).ok_or("the Wi-Fi config looks different")?;
+        let mut result = self.start_hotspot(&new).await;
+        if result.is_ok() {
+            // it first looks for other networks nearby
+            for _ in 0..HOTSPOT_TRIES {
+                if self.hotspot_channel().await.is_some() {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            result = Err("it doesn't start there".to_string());
+        }
+        self.start_hotspot(&old).await?;
+        result
     }
 
     /// The channel of a Wi-Fi network of ours, if it's up

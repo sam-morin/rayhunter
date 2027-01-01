@@ -140,6 +140,39 @@ pub fn change_config(config: &str, new: &Credentials) -> Option<String> {
     (read_config(&out).as_ref() == Some(new)).then_some(out)
 }
 
+/// Changes the channel in the config of hostapd. On 2.4 GHz, a wide channel
+/// needs room above it, or else below it.
+pub fn change_channel(config: &str, channel: u8) -> Option<String> {
+    let (from, to) = match channel {
+        1..=7 => ("[HT40-]", "[HT40+]"),
+        _ => ("[HT40+]", "[HT40-]"),
+    };
+    let mut was_there = false;
+    let mut out = String::new();
+    for line in config.lines() {
+        if line.starts_with("channel=") {
+            was_there = true;
+            out += &format!("channel={channel}");
+        } else if line.starts_with("ht_capab=") {
+            out += &line.replace(from, to);
+        } else {
+            out += line;
+        }
+        out.push('\n');
+    }
+    was_there.then_some(out)
+}
+
+/// The channel of the Wi-Fi network that the device joined, from `iw dev … link`.
+/// Returns nothing for 5 GHz, where the hotspot can't follow.
+pub fn joined_channel(link: &str) -> Option<u8> {
+    let value = |line: &str| line.trim().strip_prefix("freq:").map(str::to_string);
+    let freq = link.lines().find_map(value)?;
+    let freq: u32 = freq.trim().split('.').next()?.parse().ok()?;
+    let is_usable = (2412..=2462).contains(&freq) && (freq - 2407).is_multiple_of(5);
+    is_usable.then(|| ((freq - 2407) / 5) as u8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,6 +214,30 @@ mod tests {
         );
         // an open network
         assert!(change_config("ssid=Old\n", &new).is_none());
+    }
+
+    #[test]
+    fn test_channels() {
+        let config = "channel=0\nchanlist=1-11\nht_capab=[HT40+][SHORT-GI-20]\n";
+        assert_eq!(
+            change_channel(config, 6).unwrap(),
+            "channel=6\nchanlist=1-11\nht_capab=[HT40+][SHORT-GI-20]\n"
+        );
+        let high = change_channel(config, 11).unwrap();
+        assert_eq!(
+            high,
+            "channel=11\nchanlist=1-11\nht_capab=[HT40-][SHORT-GI-20]\n"
+        );
+        assert!(change_channel(&high, 1).unwrap().contains("[HT40+]"));
+        assert_eq!(change_channel("ssid=a\n", 6), None);
+
+        let link = |freq: &str| format!("Connected to x (on wlan1)\n\tSSID: a\n\tfreq: {freq}\n");
+        assert_eq!(joined_channel(&link("2437")), Some(6));
+        assert_eq!(joined_channel(&link("2412.0")), Some(1));
+        for other in ["2467", "5180", "2440", "x"] {
+            assert_eq!(joined_channel(&link(other)), None);
+        }
+        assert_eq!(joined_channel("Not connected.\n"), None);
     }
 
     #[test]

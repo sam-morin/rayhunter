@@ -13,6 +13,10 @@ struct FakeState {
     fast_path: bool,
     fails: Option<&'static str>,
     files: HashMap<String, String>,
+    /// The Wi-Fi network that the device joined
+    link: String,
+    /// Where the hotspot doesn't start
+    broken_channel: &'static str,
 }
 
 /// A device that only remembers what it's told
@@ -66,12 +70,14 @@ impl Fake {
             "rmmod" => state.fast_path = false,
             "hostapd_cli" => {
                 let is_up = args.contains("wlan0") || state.files.contains_key("/proc/7/cmdline");
-                return Ok(if is_up {
-                    "state=ENABLED\nfreq=2447\nchannel=8\n"
+                let config = state.files.get(WIFI_CONFIG).cloned().unwrap_or_default();
+                let channel = config.lines().find_map(|l| l.strip_prefix("channel="));
+                let channel = channel.unwrap_or("8");
+                return Ok(if is_up && channel != state.broken_channel {
+                    format!("state=ENABLED\nchannel={channel}\n")
                 } else {
-                    "Failed to connect\n"
-                }
-                .to_string());
+                    "Failed to connect\n".to_string()
+                });
             }
             // programs of guests have the number 7 and 8, the hotspot's has 5
             "hostapd" | "dnsmasq" => {
@@ -90,6 +96,7 @@ impl Fake {
             "ip" if args == "neigh show dev rhguest0" => {
                 return Ok("192.168.77.10 lladdr aa:bb:cc:dd:ee:07 REACHABLE\n".to_string());
             }
+            "iw" if args == "dev wlan1 link" => return Ok(state.link.clone()),
             "iw" if args.ends_with("station dump") => {
                 return Ok("Station 58:00:00:00:00:01 (on wlan0)\n".to_string());
             }
@@ -564,6 +571,58 @@ async fn test_hotspot_comes_back() {
     control.inner.lock().await.checked_at = None;
     control.tick().await;
     assert!(fake.file(WIFI_CONFIG).contains("ssid=New"));
+}
+
+#[tokio::test]
+async fn test_hotspot_follows_the_channel() {
+    let folder = tempfile::tempdir().unwrap();
+    let (control, fake) = control(folder.path());
+    give_hotspot(&fake);
+    let config = fake.file(WIFI_CONFIG) + "channel=4\nht_capab=[HT40+]\n";
+    fake.write(WIFI_CONFIG, &config).unwrap();
+    let join = |freq: u32| {
+        fake.0.lock().unwrap().link = format!("Connected to x (on wlan1)\n\tfreq: {freq}\n");
+    };
+    let moves = || {
+        let log = fake.take_log();
+        log.iter().filter(|l| l.starts_with("hostapd -B")).count()
+    };
+    let wait = async || {
+        let mut inner = control.inner.lock().await;
+        inner.channel_checked_at = None;
+        inner.moved_hotspot_at = None;
+    };
+    // no network, or one on 5 GHz
+    control.tick().await;
+    wait().await;
+    join(5180);
+    control.tick().await;
+    assert_eq!(moves(), 0);
+
+    wait().await;
+    join(2462);
+    control.tick().await;
+    assert_eq!(moves(), 1);
+    let moved = fake.file(WIFI_CONFIG);
+    assert!(moved.contains("channel=11\nht_capab=[HT40-]\n"));
+    assert!(moved.contains("ssid=Old\nwpa_passphrase=old-password\n"));
+    wait().await;
+    control.tick().await;
+    assert_eq!(moves(), 0);
+
+    // not again so soon
+    join(2437);
+    control.inner.lock().await.moved_hotspot_at = Some(Instant::now());
+    control.inner.lock().await.channel_checked_at = None;
+    control.tick().await;
+    assert_eq!(moves(), 0);
+
+    // it goes back if the hotspot doesn't start
+    fake.0.lock().unwrap().broken_channel = "6";
+    wait().await;
+    control.tick().await;
+    assert_eq!(moves(), 2);
+    assert_eq!(fake.file(WIFI_CONFIG), moved);
 }
 
 #[tokio::test]
