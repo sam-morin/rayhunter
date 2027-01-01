@@ -4,6 +4,7 @@
 //! blocked.
 
 pub mod api;
+mod datagram;
 pub mod devices;
 pub mod dns;
 pub mod firewall;
@@ -25,7 +26,7 @@ use tokio_util::task::TaskTracker;
 use dns::{Policy, SharedPolicy, Upstream};
 use firewall::{DNS_PORT, Firewall, Plan, TUNNEL};
 use system::System;
-use tunnel::{Tunnel, TunnelStatus};
+use tunnel::{Hop, Route, Tunnel, TunnelStatus};
 use wireguard::{Identity, Server};
 
 /// A firewall change is undone after this, unless the user keeps it
@@ -67,6 +68,12 @@ struct Vpn {
     favorites: Vec<Server>,
     is_on: bool,
     kill_switch: bool,
+    /// Whether to go through two servers, if the first one is chosen
+    #[serde(default)]
+    is_double: bool,
+    /// Never the same as `server`
+    #[serde(default)]
+    first_stop: Option<Server>,
 }
 
 impl Vpn {
@@ -89,6 +96,49 @@ impl Vpn {
         })
     }
 
+    fn hop(&self, server: &Server) -> Option<Hop> {
+        let profile = self.profile_for(server)?;
+        Some(Hop {
+            identity: profile.identity.clone(),
+            server: server.clone(),
+        })
+    }
+
+    fn route(&self) -> Result<Route, String> {
+        let hop = |server| self.hop(server).ok_or("the config file is gone");
+        // without the first stop it must not quietly go on with one
+        let first = match &self.first_stop {
+            _ if !self.is_double => None,
+            Some(server) => Some(hop(server)?),
+            None => return Err("choose the first stop of the double VPN".to_string()),
+        };
+        let exit = hop(&self.server)?;
+        Ok(Route { first, exit })
+    }
+
+    /// Switches the exit. If it was the first stop, they trade places.
+    fn set_server(&mut self, server: Server) {
+        let old = std::mem::replace(&mut self.server, server);
+        if self.is_first_stop(&self.server.host) {
+            self.first_stop = Some(old);
+        }
+    }
+
+    fn set_first_stop(&mut self, server: Server) {
+        if server.host == self.server.host {
+            match self.first_stop.take() {
+                Some(old) => self.server = old,
+                // nothing to trade with
+                None => return,
+            }
+        }
+        self.first_stop = Some(server);
+    }
+
+    fn is_first_stop(&self, host: &str) -> bool {
+        self.first_stop.as_ref().is_some_and(|s| s.host == host)
+    }
+
     /// Forgets what doesn't work anymore. Returns false if nothing is left.
     fn tidy_up(&mut self) -> bool {
         let Some(first) = self.profiles.first().map(|p| p.server.clone()) else {
@@ -102,6 +152,10 @@ impl Vpn {
         if self.profile_for(&self.server).is_none() {
             self.server = first;
         }
+        let first_stop = self.first_stop.take();
+        self.first_stop = first_stop
+            .filter(|server| server.host != self.server.host && self.profile_for(server).is_some());
+        self.is_double &= self.first_stop.is_some();
         true
     }
 }
@@ -187,6 +241,10 @@ pub struct VpnInfo {
     pub is_on: bool,
     /// Whether the internet stops while the VPN is down
     pub kill_switch: bool,
+    /// Whether it goes through two servers
+    pub is_double: bool,
+    /// The first one of these, even while it's off
+    pub first_stop: Option<Favorite>,
     pub state: VpnState,
     pub error: Option<String>,
     /// None until there's a config file
@@ -218,6 +276,9 @@ pub struct NetworkInfo {
 pub struct VpnChange {
     pub is_on: Option<bool>,
     pub kill_switch: Option<bool>,
+    pub is_double: Option<bool>,
+    /// The server to go through first, for a double VPN
+    pub first_stop: Option<String>,
     /// The server to switch to
     pub location: Option<String>,
     /// All servers that the device's screen is to offer
@@ -255,8 +316,10 @@ struct Inner {
 }
 
 /// From the buttons of the device
+#[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     Toggle,
+    ToggleDouble,
     Location(String),
 }
 
@@ -347,19 +410,17 @@ impl Inner {
             self.removed_fast_path |= self.system.stop_fast_path().await?;
         }
         if let Some(vpn) = self.vpn.as_ref().filter(|vpn| vpn.is_on) {
-            let server = &vpn.server;
-            let profile = vpn.profile_for(server).ok_or("the config file is gone")?;
-            let identity = &profile.identity;
+            let route = vpn.route()?;
             match &self.tunnel {
-                Some(tunnel) if tunnel.is_target(identity, server) => {}
-                Some(tunnel) if self.system.has_tunnel_address(identity).await => {
-                    tunnel.set_target(identity.clone(), server.clone());
+                Some(tunnel) if tunnel.is_target(&route) => {}
+                Some(tunnel) if self.system.has_tunnel_address(&route).await => {
+                    self.system.set_tunnel_mtu(&route).await?;
+                    tunnel.set_target(route);
                 }
                 _ => {
                     self.tunnel = None;
-                    let device = self.system.open_tunnel(identity).await?;
-                    let (identity, server) = (identity.clone(), server.clone());
-                    let tunnel = Tunnel::start(device, identity, server)
+                    let device = self.system.open_tunnel(&route).await?;
+                    let tunnel = Tunnel::start(device, route)
                         .map_err(|e| format!("couldn't start the VPN: {e}"))?;
                     self.tunnel = Some(tunnel);
                     self.tunnels += 1;
@@ -511,6 +572,8 @@ impl Inner {
         VpnInfo {
             is_on: vpn.is_on,
             kill_switch: vpn.kill_switch,
+            is_double: vpn.is_double,
+            first_stop: vpn.first_stop.as_ref().map(Favorite::from),
             state: match status.connected_since {
                 _ if !vpn.is_on => VpnState::Off,
                 _ if self.problem.is_some() => VpnState::Failed,
@@ -547,7 +610,11 @@ impl Inner {
                 });
             }
         }
-        let mut saved = vpn.favorites.iter().chain([&vpn.server]);
+        let mut saved = vpn
+            .favorites
+            .iter()
+            .chain([&vpn.server])
+            .chain(&vpn.first_stop);
         saved
             .find(|server| server.host == host)
             .cloned()
@@ -631,6 +698,10 @@ impl NetworkControl {
                 is_on: Some(!self.screen().is_on),
                 ..Default::default()
             },
+            Request::ToggleDouble => VpnChange {
+                is_double: Some(!self.screen().is_double),
+                ..Default::default()
+            },
             Request::Location(host) => VpnChange {
                 is_on: Some(true),
                 location: Some(host),
@@ -687,13 +758,22 @@ impl NetworkControl {
             favorites: vec![],
             is_on: false,
             kill_switch: true,
+            is_double: false,
+            first_stop: None,
         });
         vpn.profiles.retain(|p| p.server.host != server.host);
         if vpn.profiles.len() >= MAX_PROFILES {
             return Err(format!("there's only room for {MAX_PROFILES} files"));
         }
-        vpn.server = server.clone();
-        vpn.profiles.push(Profile { identity, server });
+        vpn.profiles.push(Profile {
+            identity,
+            server: server.clone(),
+        });
+        vpn.set_server(server.clone());
+        // a new file for the same server may have another key
+        if vpn.is_first_stop(&server.host) {
+            vpn.first_stop = Some(server);
+        }
         save(&self.vpn_path, &vpn)?;
         info!("added a VPN config file for {}", vpn.server.host);
         inner.vpn = Some(vpn);
@@ -721,6 +801,10 @@ impl NetworkControl {
             Some(host) => Some(inner.find_server(host)?),
             None => None,
         };
+        let first_stop = match &change.first_stop {
+            Some(host) => Some(inner.find_server(host)?),
+            None => None,
+        };
         let favorites = match &change.favorites {
             Some(hosts) if hosts.len() > MAX_FAVORITES => {
                 return Err(format!("the screen only has room for {MAX_FAVORITES}"));
@@ -734,7 +818,18 @@ impl NetworkControl {
         let mut vpn = inner.vpn.clone().ok_or("add a config file first")?;
         if let Some(server) = server {
             info!("switching the VPN to {}", server.host);
-            vpn.server = server;
+            vpn.set_server(server);
+        }
+        if let Some(server) = first_stop {
+            info!("the VPN goes through {} first", server.host);
+            if server.host == vpn.server.host && vpn.first_stop.is_none() {
+                return Err("choose two different locations".to_string());
+            }
+            vpn.set_first_stop(server);
+        }
+        vpn.is_double = change.is_double.unwrap_or(vpn.is_double);
+        if vpn.is_double && vpn.first_stop.is_none() {
+            return Err("choose the first stop".to_string());
         }
         vpn.favorites = favorites.unwrap_or(vpn.favorites);
         vpn.is_on = change.is_on.unwrap_or(vpn.is_on);

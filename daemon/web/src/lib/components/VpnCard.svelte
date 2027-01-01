@@ -1,6 +1,13 @@
 <script lang="ts">
     import { bytes_text, duration_text } from '$lib/format';
-    import { add_vpn_config, config_problem, set_vpn, type Network, type Vpn } from '$lib/network';
+    import {
+        add_vpn_config,
+        config_problem,
+        double_hint,
+        set_vpn,
+        type Network,
+        type Vpn,
+    } from '$lib/network';
     import LocationPicker from './LocationPicker.svelte';
     import Switch from './Switch.svelte';
 
@@ -16,6 +23,8 @@
 
     let is_adding = $state(false);
     let is_picking = $state(false);
+    let is_picking_first = $state(false);
+    let hint = $derived(double_hint(vpn));
     let config = $state('');
     let name = $state('');
     let problem: string | null = $state(null);
@@ -94,8 +103,13 @@
         </div>
         <dl class="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
             <div class="col-span-2 min-w-0">
-                <dt class="quiet text-xs">Location</dt>
-                <dd class="font-semibold break-words">{vpn.server.name}</dd>
+                <dt class="quiet text-xs">
+                    {vpn.is_double ? 'Your devices go through' : 'Location'}
+                </dt>
+                <dd class="font-semibold break-words">
+                    {#if vpn.is_double && vpn.first_stop}{vpn.first_stop.name} →{/if}
+                    {vpn.server.name}
+                </dd>
             </div>
             {#if vpn.connected_secs !== null}
                 <div>
@@ -130,6 +144,41 @@
                     )}
             />
         </div>
+        <div
+            class="flex items-center justify-between gap-4 border-t border-gray-200 pt-3 dark:border-gray-800"
+        >
+            <div>
+                <p class="text-sm font-semibold">Double VPN</p>
+                <p class="quiet text-sm">
+                    Go through two servers, one inside the other. More private, but slower
+                </p>
+            </div>
+            <Switch
+                label="Double VPN"
+                is_on={vpn.is_double}
+                disabled={is_busy}
+                onclick={() => {
+                    if (vpn.first_stop === null) is_picking_first = !is_picking_first;
+                    else
+                        change(
+                            () => set_vpn({ is_double: !vpn.is_double }),
+                            "Couldn't change the double VPN"
+                        );
+                }}
+            />
+        </div>
+        {#if hint}<p class="quiet text-xs">{hint}</p>{/if}
+        {#if is_picking_first}
+            <LocationPicker {vpn} {is_busy} {change} is_first_stop />
+        {/if}
+        {#if is_picking_first || vpn.first_stop !== null}
+            <button
+                class="{link} self-start"
+                aria-expanded={is_picking_first}
+                onclick={() => (is_picking_first = !is_picking_first)}
+                >{is_picking_first ? 'Close first stop' : 'Change first stop'}</button
+            >
+        {/if}
     {/if}
 
     {#if is_picking && vpn.server !== null}

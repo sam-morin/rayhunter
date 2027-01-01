@@ -1,6 +1,6 @@
 //! More pages: radar, hunt, collection, network, QR code and settings.
 
-use crate::network::{Favorite, VpnInfo, VpnState};
+use crate::network::{Request, VpnInfo, VpnState};
 use qrcodegen::{QrCode, QrCodeEcc};
 use wifi_station::WifiState;
 
@@ -554,32 +554,37 @@ pub fn render_modes(data: &ScreenData, chosen: usize) -> Canvas {
     menu(data, "WHERE ARE YOU?", &rows, chosen, hint)
 }
 
-/// The locations that the VPN's menu offers, after the switch
-pub fn vpn_choices(vpn: &VpnInfo) -> Vec<&Favorite> {
-    let mut choices: Vec<&Favorite> = vec![];
+/// What the VPN's menu offers, whether it's what's used now, and what it does
+pub fn vpn_choices(vpn: &VpnInfo) -> Vec<(&str, bool, Request)> {
+    if vpn.server.is_none() {
+        return vec![];
+    }
+    let toggle = if vpn.is_on { "Turn off" } else { "Turn on" };
+    let mut choices = vec![(toggle, false, Request::Toggle)];
+    if vpn.first_stop.is_some() {
+        let double = if vpn.is_double {
+            "Double: turn off"
+        } else {
+            "Double: turn on"
+        };
+        choices.push((double, false, Request::ToggleDouble));
+    }
     for server in vpn.server.iter().chain(&vpn.favorites).chain(&vpn.files) {
-        if choices.iter().all(|other| other.host != server.host) {
-            choices.push(server);
+        let request = Request::Location(server.host.clone());
+        if choices.iter().all(|(_, _, other)| *other != request) {
+            let is_current = vpn.server.as_ref().is_some_and(|s| s.host == server.host);
+            choices.push((&server.name, is_current, request));
         }
     }
     choices
 }
 
 pub fn render_vpn_menu(data: &ScreenData, chosen: usize) -> Canvas {
-    let toggle = if data.vpn.is_on {
-        "Turn off"
-    } else {
-        "Turn on"
-    };
-    let mut rows = vec![(toggle, "", false)];
-    for location in vpn_choices(&data.vpn) {
-        let is_current = data
-            .vpn
-            .server
-            .as_ref()
-            .is_some_and(|s| s.host == location.host);
-        rows.push((&location.name, if is_current { "now" } else { "" }, false));
-    }
+    let choices = vpn_choices(&data.vpn);
+    let rows: Vec<_> = choices
+        .iter()
+        .map(|(name, is_current, _)| (*name, if *is_current { "now" } else { "" }, false))
+        .collect();
     menu(data, "VPN", &rows, chosen, "wait to go back")
 }
 
@@ -613,6 +618,13 @@ pub(super) fn vpn(canvas: &mut Canvas, data: &ScreenData) {
     for line in wrap(&server.name, 20, 1) {
         canvas.text(&line, 5, 36, &FONT_6X10, TEXT);
     }
+    let mut top = 54;
+    if let Some(first) = vpn.first_stop.as_ref().filter(|_| vpn.is_double) {
+        for line in wrap(&format!("via {}", first.name), 20, 1) {
+            canvas.text(&line, 5, 47, &FONT_6X10, DIM);
+        }
+        top = 64;
+    }
     if let Some(secs) = vpn.connected_secs {
         let rows = [
             ("for", duration_text(Duration::from_secs(secs))),
@@ -620,7 +632,7 @@ pub(super) fn vpn(canvas: &mut Canvas, data: &ScreenData) {
             ("up", bytes_text(vpn.up_bytes)),
         ];
         for (i, (label, value)) in rows.iter().enumerate() {
-            let y = 54 + i as i32 * 14;
+            let y = top + i as i32 * 14;
             canvas.text(label, 5, y, &FONT_6X10, DIM);
             canvas.text_right(value, W - 5, y, &FONT_6X10, TEXT);
             canvas.rect(5, y + 11, W - 10, 1, PANEL);
@@ -632,7 +644,7 @@ pub(super) fn vpn(canvas: &mut Canvas, data: &ScreenData) {
             false => ["Internet doesn't use", "the VPN."],
         };
         for (i, line) in lines.into_iter().enumerate() {
-            canvas.text(line, 5, 58 + i as i32 * 11, &FONT_6X10, DIM);
+            canvas.text(line, 5, top + 4 + i as i32 * 11, &FONT_6X10, DIM);
         }
     }
     canvas.text_center("hold Menu: change", 110, &FONT_5X8, YELLOW);

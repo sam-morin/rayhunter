@@ -369,3 +369,65 @@ async fn test_several_files() {
     let info = control.remove_vpn_config("192.0.2.2").await.unwrap().vpn;
     assert_eq!(info.server, None);
 }
+
+#[tokio::test]
+async fn test_double_vpn() {
+    let _dns = DNS.lock().await;
+    let folder = tempfile::tempdir().unwrap();
+    let (control, fake) = control(folder.path());
+    for host in ["a.invalid", "b.invalid"] {
+        control.add_vpn_config(&config(host), None).await.unwrap();
+    }
+    let double = |is_double| VpnChange {
+        is_double: Some(is_double),
+        is_on: Some(true),
+        ..Default::default()
+    };
+    let first = |host: &str| VpnChange {
+        first_stop: Some(host.to_string()),
+        ..Default::default()
+    };
+    // it needs two different ones
+    assert!(control.change_vpn(double(true)).await.is_err());
+    assert!(control.change_vpn(first("b.invalid")).await.is_err());
+    assert!(!control.info().await.vpn.is_double);
+    control.change_vpn(first("a.invalid")).await.unwrap();
+    fake.take_log();
+    control.change_vpn(double(true)).await.unwrap();
+    assert!(fake.take_log().join("\n").contains("tunnel open"));
+
+    let hosts = |vpn: VpnInfo| [vpn.first_stop.unwrap().host, vpn.server.unwrap().host];
+    assert_eq!(hosts(control.info().await.vpn), ["a.invalid", "b.invalid"]);
+    // choosing one for the other's place swaps them
+    let change = VpnChange {
+        location: Some("a.invalid".to_string()),
+        ..Default::default()
+    };
+    let info = control.change_vpn(change).await.unwrap();
+    assert_eq!(hosts(info.vpn), ["b.invalid", "a.invalid"]);
+    let info = control.change_vpn(first("a.invalid")).await.unwrap();
+    assert_eq!(hosts(info.vpn), ["a.invalid", "b.invalid"]);
+
+    // the same tunnel gets longer packets without the second server
+    fake.take_log();
+    control.change_vpn(double(false)).await.unwrap();
+    let log = fake.take_log().join("\n");
+    assert!(log.contains("link set dev rhvpn0 mtu 1360 up"), "{log}");
+    assert!(!log.contains("tunnel open"));
+    control.change_vpn(double(true)).await.unwrap();
+    assert!(fake.take_log().join("\n").contains("mtu 1300 up"));
+
+    let info = control.remove_vpn_config("a.invalid").await.unwrap();
+    assert!(!info.vpn.is_double && info.vpn.first_stop.is_none());
+    control.remove_vpn_config("b.invalid").await.unwrap();
+}
+
+#[test]
+fn test_reads_settings_from_before_double_vpn() {
+    let server = format!(r#"{{"host":"a.b","port":1,"public_key":"{KEY}","name":null}}"#);
+    let json = format!(
+        r#"{{"profiles":[],"server":{server},"favorites":[],"is_on":true,"kill_switch":true}}"#
+    );
+    let vpn: Vpn = serde_json::from_str(&json).unwrap();
+    assert!(!vpn.is_double && vpn.first_stop.is_none());
+}

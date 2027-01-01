@@ -18,6 +18,10 @@ export interface Vpn {
     kill_switch: boolean;
     state: 'off' | 'connecting' | 'connected' | 'failed';
     error: string | null;
+    /** Whether it goes through two servers */
+    is_double: boolean;
+    /** The first one of these, even while it's off */
+    first_stop: VpnServer | null;
     /** Null without a config file. The keys never leave the device. */
     server: VpnServer | null;
     /** All config files */
@@ -82,6 +86,8 @@ export const get_network = () => send('GET', '');
 export const set_vpn = (vpn: {
     is_on?: boolean;
     kill_switch?: boolean;
+    is_double?: boolean;
+    first_stop?: string;
     location?: string;
     favorites?: string[];
 }) => send('POST', '/vpn', vpn);
@@ -91,6 +97,16 @@ export const remove_vpn_config = (host: string) =>
     send('DELETE', `/vpn-config/${encodeURIComponent(host)}`);
 export async function get_locations(): Promise<VpnLocation[]> {
     return JSON.parse(await req('GET', '/api/network/locations'));
+}
+
+/** Why two servers may be less private than they could be, or null */
+export function double_hint(vpn: Vpn): string | null {
+    const { first_stop, server } = vpn;
+    if (!vpn.is_double || !first_stop || !server) return null;
+    const is_surfshark = (s: VpnServer) => s.host.endsWith('.surfshark.com');
+    return is_surfshark(first_stop) && is_surfshark(server)
+        ? 'Both are from Surfshark, which could still connect the two. With servers of two companies, neither knows both who you are and where you go.'
+        : null;
 }
 
 /** Those that have all words in their name or country, ignoring accents */

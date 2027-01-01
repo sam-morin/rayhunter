@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::network::{NetworkControl, Request};
+use crate::network::NetworkControl;
 use chrono::Timelike;
 use log::{info, warn};
 use rayhunter::analysis::analyzer::EventType;
@@ -681,8 +681,7 @@ pub fn run_pages(
             around.wifi = wifi.read().await.clone();
             if let Some(network) = &network {
                 around.vpn = network.screen();
-                let is_set_up = around.vpn.server.is_some();
-                player.vpn_rows = is_set_up as usize * (1 + vpn_choices(&around.vpn).len());
+                player.vpn_rows = vpn_choices(&around.vpn).len();
             }
             let hour = rayhunter::clock::get_adjusted_now().hour();
             player.is_night = player.settings.night_mode.is_night(hour);
@@ -715,12 +714,8 @@ pub fn run_pages(
             if let Some(row) = player.wants_vpn.take()
                 && let Some(network) = &network
             {
-                let request = match row.checked_sub(1) {
-                    None => Some(Request::Toggle),
-                    Some(i) => vpn_choices(&around.vpn)
-                        .get(i)
-                        .map(|location| Request::Location(location.host.clone())),
-                };
+                let choices = vpn_choices(&around.vpn);
+                let request = choices.get(row).map(|(_, _, request)| request.clone());
                 if let Some(request) = request {
                     network.request(request);
                 }

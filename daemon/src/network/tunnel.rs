@@ -7,7 +7,32 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
+use super::datagram::TUNNEL_OVERHEAD;
 use super::wireguard::{Identity, Server};
+
+/// A server, and who we are to it
+#[derive(Clone, PartialEq)]
+pub struct Hop {
+    pub identity: Identity,
+    pub server: Server,
+}
+
+/// The way to the internet
+#[derive(Clone, PartialEq)]
+pub struct Route {
+    /// For a double VPN. It only sees the exit, and the exit only sees it.
+    pub first: Option<Hop>,
+    pub exit: Hop,
+}
+
+impl Route {
+    /// How long packets may be
+    pub fn mtu(&self) -> u16 {
+        let exit = self.exit.identity.mtu;
+        let first = self.first.as_ref().map(|first| first.identity.mtu);
+        first.map_or(exit, |mtu| exit.min(mtu.saturating_sub(TUNNEL_OVERHEAD)))
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TunnelStatus {
@@ -21,7 +46,7 @@ pub struct TunnelStatus {
 struct Shared {
     should_stop: AtomicBool,
     /// Counted up with each change
-    target: Mutex<(u32, Identity, Server)>,
+    target: Mutex<(u32, Route)>,
     status: Mutex<TunnelStatus>,
 }
 
@@ -34,10 +59,10 @@ pub struct Tunnel(Arc<Shared>);
 
 impl Tunnel {
     /// `device` is a TUN device, which goes away with the tunnel.
-    pub fn start(device: File, identity: Identity, server: Server) -> io::Result<Self> {
+    pub fn start(device: File, route: Route) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             should_stop: AtomicBool::new(false),
-            target: Mutex::new((0, identity, server)),
+            target: Mutex::new((0, route)),
             status: Mutex::default(),
         });
         #[cfg(feature = "vpn")]
@@ -57,15 +82,14 @@ impl Tunnel {
         lock(&self.0.status).clone()
     }
 
-    pub fn is_target(&self, identity: &Identity, server: &Server) -> bool {
-        let target = lock(&self.0.target);
-        target.1 == *identity && target.2 == *server
+    pub fn is_target(&self, route: &Route) -> bool {
+        lock(&self.0.target).1 == *route
     }
 
     /// Switches over without letting anything around the tunnel.
-    pub fn set_target(&self, identity: Identity, server: Server) {
+    pub fn set_target(&self, route: Route) {
         let mut target = lock(&self.0.target);
-        *target = (target.0.wrapping_add(1), identity, server);
+        *target = (target.0.wrapping_add(1), route);
         *lock(&self.0.status) = TunnelStatus::default();
     }
 }
@@ -113,8 +137,8 @@ pub fn open_device(_name: &str) -> io::Result<File> {
 #[cfg(feature = "vpn")]
 mod engine {
     use std::io::{Read, Write};
-    use std::net::{ToSocketAddrs, UdpSocket};
-    use std::os::fd::AsRawFd;
+    use std::net::{SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
+    use std::os::fd::{AsRawFd, RawFd};
     use std::time::Duration;
 
     use boringtun::noise::{Tunn, TunnResult};
@@ -122,12 +146,13 @@ mod engine {
     use log::{info, warn};
 
     use super::*;
+    use crate::network::datagram;
     use crate::network::wireguard::decode_key;
 
     /// Keeps the way back open through the provider's NAT
     const KEEPALIVE_SECS: u16 = 25;
     const TICK: Duration = Duration::from_millis(250);
-    const ANSWER_WITHIN: Duration = Duration::from_secs(15);
+    const ANSWER_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 15 });
     /// Keys are renewed at this age, which also shows that the server's there
     const RENEW_AFTER: Duration = Duration::from_secs(120);
     const GIVE_UP_AFTER: Duration = Duration::from_secs(165);
@@ -144,12 +169,208 @@ mod engine {
         Lost(String),
     }
 
+    /// How a session reaches its server
+    enum Link {
+        Direct(UdpSocket),
+        /// In packets of another session
+        Through {
+            session: Box<Session>,
+            ours: SocketAddrV4,
+            server: SocketAddrV4,
+            sent: u16,
+            buffer: Box<[u8; MAX_PACKET]>,
+        },
+    }
+
+    impl Link {
+        /// A full queue or a network that's gone shows by the silence.
+        fn send(&mut self, content: &[u8]) {
+            match self {
+                Link::Direct(socket) => {
+                    let _ = socket.send(content);
+                }
+                Link::Through {
+                    session,
+                    ours,
+                    server,
+                    sent,
+                    buffer,
+                } => {
+                    *sent = sent.wrapping_add(1);
+                    if let Some(packet) =
+                        datagram::wrap(*ours, *server, *sent, content, &mut buffer[..])
+                    {
+                        session.send(packet);
+                    }
+                }
+            }
+        }
+
+        /// Returns None once nothing's left, and 0 for what isn't for us.
+        fn receive(&mut self, out: &mut [u8]) -> Option<usize> {
+            match self {
+                Link::Direct(socket) => socket.recv(out).ok(),
+                Link::Through {
+                    session,
+                    ours,
+                    server,
+                    buffer,
+                    ..
+                } => {
+                    let length = session.receive(&mut buffer[..])?;
+                    let content = datagram::unwrap(*server, *ours, &buffer[..length]);
+                    let content = content.filter(|content| content.len() <= out.len());
+                    Some(content.map_or(0, |content| {
+                        out[..content.len()].copy_from_slice(content);
+                        content.len()
+                    }))
+                }
+            }
+        }
+
+        fn socket(&self) -> RawFd {
+            match self {
+                Link::Direct(socket) => socket.as_raw_fd(),
+                Link::Through { session, .. } => session.link.socket(),
+            }
+        }
+    }
+
+    /// The connection to one server
+    struct Session {
+        link: Link,
+        tunnel: Tunn,
+        packet: Box<[u8; MAX_PACKET]>,
+        out: Box<[u8; MAX_PACKET + 64]>,
+        started: Instant,
+        heard_at: Instant,
+        renewed_at: Instant,
+        /// The first packet since the server was last heard
+        unanswered_since: Option<Instant>,
+        is_connected: bool,
+    }
+
+    impl Session {
+        fn start(link: Link, number: u32, hop: &Hop) -> Result<Self, String> {
+            let (Some(private), Some(public)) = (
+                decode_key(&hop.identity.private_key),
+                decode_key(&hop.server.public_key),
+            ) else {
+                return Err("The keys in the config file are wrong.".to_string());
+            };
+            let tunnel = Tunn::new(
+                StaticSecret::from(private),
+                PublicKey::from(public),
+                hop.identity.preshared_key.as_deref().and_then(decode_key),
+                Some(KEEPALIVE_SECS),
+                number & 0xff_ffff,
+                None,
+            );
+            let now = Instant::now();
+            let mut session = Session {
+                link,
+                tunnel,
+                packet: Box::new([0; MAX_PACKET]),
+                out: Box::new([0; MAX_PACKET + 64]),
+                started: now,
+                heard_at: now,
+                renewed_at: now,
+                unanswered_since: None,
+                is_connected: false,
+            };
+            session.shake_hands(true);
+            Ok(session)
+        }
+
+        fn shake_hands(&mut self, is_first: bool) {
+            let result = self
+                .tunnel
+                .format_handshake_initiation(&mut self.out[..], is_first);
+            if let TunnResult::WriteToNetwork(packet) = result {
+                self.link.send(packet);
+            }
+        }
+
+        /// Until it's connected, the packet waits.
+        fn send(&mut self, packet: &[u8]) {
+            self.unanswered_since.get_or_insert_with(Instant::now);
+            let result = self.tunnel.encapsulate(packet, &mut self.out[..]);
+            if let TunnResult::WriteToNetwork(packet) = result {
+                self.link.send(packet);
+            }
+        }
+
+        /// Returns None once nothing's left, and 0 for what has no content.
+        fn receive(&mut self, content: &mut [u8]) -> Option<usize> {
+            let length = self.link.receive(&mut self.packet[..])?;
+            if length == 0 {
+                return Some(0);
+            }
+            let packet = &self.packet[..length];
+            let mut result = self.tunnel.decapsulate(None, packet, &mut self.out[..]);
+            // the first one may be followed by what had to wait for it
+            while let TunnResult::WriteToNetwork(packet) = result {
+                self.link.send(packet);
+                self.heard_at = Instant::now();
+                result = self.tunnel.decapsulate(None, &[], &mut self.out[..]);
+            }
+            let length = match result {
+                TunnResult::WriteToTunnelV4(packet, _) if packet.len() <= content.len() => {
+                    content[..packet.len()].copy_from_slice(packet);
+                    packet.len()
+                }
+                TunnResult::Done => 0,
+                // anybody can send nonsense
+                _ => return Some(0),
+            };
+            self.heard_at = Instant::now();
+            self.unanswered_since = None;
+            Some(length)
+        }
+
+        /// Keeps it going, or tells why it ended.
+        fn tick(&mut self, now: Instant) -> Result<(), String> {
+            if let Link::Through { session, .. } = &mut self.link {
+                session.tick(now).map_err(|e| format!("First stop: {e}"))?;
+            }
+            let stopped = || Err("The server stopped answering.".to_string());
+            match self.tunnel.update_timers(&mut self.out[..]) {
+                TunnResult::Err(_) => return stopped(),
+                TunnResult::WriteToNetwork(packet) => self.link.send(packet),
+                _ => {}
+            }
+            let age = self.tunnel.time_since_last_handshake();
+            if age.is_some_and(|age| age >= RENEW_AFTER)
+                && now.duration_since(self.renewed_at) >= Duration::from_secs(5)
+            {
+                self.renewed_at = now;
+                self.shake_hands(false);
+            }
+            match age {
+                None if self.is_connected || now.duration_since(self.started) >= ANSWER_WITHIN => {
+                    return Err("The server doesn't answer.".to_string());
+                }
+                Some(age) if age >= GIVE_UP_AFTER => return stopped(),
+                _ => {}
+            }
+            let is_silent = |at: Instant| now.duration_since(at) >= SILENCE;
+            if self.is_connected
+                && self.unanswered_since.is_some_and(is_silent)
+                && is_silent(self.heard_at)
+            {
+                return stopped();
+            }
+            self.is_connected = age.is_some();
+            Ok(())
+        }
+    }
+
     pub(super) fn run(mut device: File, shared: &Shared) {
         let mut last_error = String::new();
         while !shared.should_stop.load(Ordering::Relaxed) {
-            let (number, identity, server) = lock(&shared.target).clone();
-            let end = connect(&server).map_or_else(End::Lost, |socket| {
-                drive(&mut device, &socket, shared, number, &identity, &server)
+            let (number, route) = lock(&shared.target).clone();
+            let end = connect(&route, number).map_or_else(End::Lost, |session| {
+                drive(&mut device, session, shared, number, &route)
             });
             let error = match end {
                 End::Stopped => break,
@@ -185,24 +406,50 @@ mod engine {
         info!("the VPN is off");
     }
 
-    fn connect(server: &Server) -> Result<UdpSocket, String> {
-        let address = (server.host.as_str(), server.port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut all| all.find(|address| address.is_ipv4()))
-            .ok_or("Couldn't look up the server. Is there internet?")?;
-        let connect = || {
+    fn look_up(server: &Server) -> Result<SocketAddrV4, String> {
+        let addresses = (server.host.as_str(), server.port).to_socket_addrs().ok();
+        addresses
+            .and_then(|mut all| {
+                all.find_map(|address| match address {
+                    SocketAddr::V4(address) => Some(address),
+                    SocketAddr::V6(_) => None,
+                })
+            })
+            .ok_or("Couldn't look up the server. Is there internet?".to_string())
+    }
+
+    fn connect(route: &Route, number: u32) -> Result<Session, String> {
+        let open = |address: SocketAddrV4| {
             let socket = UdpSocket::bind("0.0.0.0:0")?;
             socket.connect(address)?;
             socket.set_nonblocking(true)?;
             io::Result::Ok(socket)
         };
-        connect().map_err(|e| format!("Couldn't reach the server: {e}"))
+        let direct = |hop: &Hop| {
+            let socket = open(look_up(&hop.server)?)
+                .map_err(|e| format!("Couldn't reach the server: {e}"))?;
+            Session::start(Link::Direct(socket), number, hop)
+        };
+        let Some(first) = &route.first else {
+            return direct(&route.exit);
+        };
+        let server = look_up(&route.exit.server)?;
+        let session = direct(first).map_err(|e| format!("First stop: {e}"))?;
+        // nobody else uses ports on the address that the first server gave us
+        let port = 20_000 + (number % 20_000) as u16;
+        let link = Link::Through {
+            session: Box::new(session),
+            ours: SocketAddrV4::new(first.identity.address, port),
+            server,
+            sent: 0,
+            buffer: Box::new([0; MAX_PACKET]),
+        };
+        Session::start(link, number.wrapping_add(1), &route.exit)
     }
 
     /// Waits until there's something to read, but not for long.
-    fn wait(device: &File, socket: &UdpSocket) {
-        let mut files = [device.as_raw_fd(), socket.as_raw_fd()].map(|fd| libc::pollfd {
+    fn wait(device: &File, socket: RawFd) {
+        let mut files = [device.as_raw_fd(), socket].map(|fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
@@ -217,68 +464,25 @@ mod engine {
 
     fn drive(
         device: &mut File,
-        socket: &UdpSocket,
+        mut session: Session,
         shared: &Shared,
         number: u32,
-        identity: &Identity,
-        server: &Server,
+        route: &Route,
     ) -> End {
-        let (Some(private), Some(public)) = (
-            decode_key(&identity.private_key),
-            decode_key(&server.public_key),
-        ) else {
-            return End::Lost("The keys in the config file are wrong.".to_string());
-        };
-        let mut tunnel = Tunn::new(
-            StaticSecret::from(private),
-            PublicKey::from(public),
-            identity.preshared_key.as_deref().and_then(decode_key),
-            Some(KEEPALIVE_SECS),
-            number & 0xff_ffff,
-            None,
-        );
         let mut packet = [0; MAX_PACKET];
-        let mut out = [0; MAX_PACKET + 64];
-        let started = Instant::now();
-        let mut ticked_at = started;
-        let mut heard_at = started;
-        let mut renewed_at = started;
-        // the first packet since the server was last heard
-        let mut unanswered_since: Option<Instant> = None;
+        let mut ticked_at = Instant::now();
         let mut is_connected = false;
         let (mut down, mut up) = (0, 0);
-
-        // a full queue or a network that's gone shows by the silence
-        let send = |result: TunnResult| {
-            if let TunnResult::WriteToNetwork(packet) = result {
-                let _ = socket.send(packet);
-            }
-        };
-        send(tunnel.format_handshake_initiation(&mut out, true));
         loop {
-            wait(device, socket);
+            wait(device, session.link.socket());
             for _ in 0..AT_ONCE {
-                let Ok(length) = socket.recv(&mut packet) else {
+                let Some(length) = session.receive(&mut packet) else {
                     break;
                 };
-                let mut result = tunnel.decapsulate(None, &packet[..length], &mut out);
-                // the first one may be followed by what had to wait for it
-                while let TunnResult::WriteToNetwork(packet) = result {
-                    let _ = socket.send(packet);
-                    heard_at = Instant::now();
-                    result = tunnel.decapsulate(None, &[], &mut out);
+                if length > 0 {
+                    down += length as u64;
+                    let _ = device.write(&packet[..length]);
                 }
-                match result {
-                    TunnResult::WriteToTunnelV4(packet, _) => {
-                        down += packet.len() as u64;
-                        let _ = device.write(packet);
-                        heard_at = Instant::now();
-                    }
-                    TunnResult::Done => heard_at = Instant::now(),
-                    // anybody can send nonsense
-                    _ => continue,
-                }
-                unanswered_since = None;
             }
             for _ in 0..AT_ONCE {
                 let Ok(length @ 1..) = device.read(&mut packet) else {
@@ -289,8 +493,7 @@ mod engine {
                     continue;
                 }
                 up += length as u64;
-                unanswered_since.get_or_insert_with(Instant::now);
-                send(tunnel.encapsulate(&packet[..length], &mut out));
+                session.send(&packet[..length]);
             }
 
             let now = Instant::now();
@@ -301,40 +504,22 @@ mod engine {
             if shared.should_stop.load(Ordering::Relaxed) {
                 return End::Stopped;
             }
-            let result = tunnel.update_timers(&mut out);
-            if let TunnResult::Err(_) = result {
-                return End::Lost("The server stopped answering.".to_string());
+            if let Err(error) = session.tick(now) {
+                return End::Lost(error);
             }
-            send(result);
-            let age = tunnel.time_since_last_handshake();
-            if age.is_some_and(|age| age >= RENEW_AFTER)
-                && now.duration_since(renewed_at) >= Duration::from_secs(5)
-            {
-                renewed_at = now;
-                send(tunnel.format_handshake_initiation(&mut out, false));
-            }
-            match age {
-                None if is_connected || started.elapsed() >= ANSWER_WITHIN => {
-                    return End::Lost("The server doesn't answer.".to_string());
-                }
-                Some(age) if age >= GIVE_UP_AFTER => {
-                    return End::Lost("The server stopped answering.".to_string());
-                }
-                _ => {}
-            }
-            let is_silent = unanswered_since.is_some_and(|at| now.duration_since(at) >= SILENCE)
-                && now.duration_since(heard_at) >= SILENCE;
-            if is_connected && is_silent {
-                return End::Lost("The server stopped answering.".to_string());
-            }
-
             let target = lock(&shared.target);
             if target.0 != number {
                 return End::Changed;
             }
             let mut status = lock(&shared.status);
-            if age.is_some() && !is_connected {
-                info!("the VPN is connected to {}", server.host);
+            if session.is_connected && !is_connected {
+                match &route.first {
+                    Some(first) => info!(
+                        "the VPN is connected to {} through {}",
+                        route.exit.server.host, first.server.host
+                    ),
+                    None => info!("the VPN is connected to {}", route.exit.server.host),
+                }
                 is_connected = true;
                 status.connected_since = Some(now);
                 status.error = None;
@@ -349,6 +534,7 @@ mod engine {
         use std::net::Ipv4Addr;
         use std::os::fd::OwnedFd;
         use std::os::unix::net::UnixDatagram;
+        use std::sync::atomic::AtomicU32;
 
         use super::*;
 
@@ -405,6 +591,74 @@ mod engine {
             }
         }
 
+        /// A server that lets packets out, and the number of those
+        fn run_relay(stop: Arc<AtomicBool>) -> (Server, Arc<AtomicU32>) {
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_millis(5)))
+                .unwrap();
+            let outside = UdpSocket::bind("127.0.0.1:0").unwrap();
+            outside
+                .set_read_timeout(Some(Duration::from_millis(5)))
+                .unwrap();
+            let public = PublicKey::from(&StaticSecret::from(SERVER));
+            let server = Server {
+                host: "127.0.0.1".to_string(),
+                port: socket.local_addr().unwrap().port(),
+                public_key: encode(public.as_bytes()),
+                name: None,
+            };
+            let count = Arc::new(AtomicU32::new(0));
+            let passed = count.clone();
+            std::thread::spawn(move || {
+                let client = PublicKey::from(&StaticSecret::from(decode_key(CLIENT).unwrap()));
+                let mut tunnel = Tunn::new(StaticSecret::from(SERVER), client, None, None, 2, None);
+                let (mut packet, mut out) = ([0; MAX_PACKET], [0; MAX_PACKET]);
+                let mut client_at = None;
+                let mut inner_at = None;
+                while !stop.load(Ordering::Relaxed) {
+                    if let Ok((length, from)) = socket.recv_from(&mut packet) {
+                        client_at = Some(from);
+                        match tunnel.decapsulate(None, &packet[..length], &mut out) {
+                            TunnResult::WriteToNetwork(answer) => {
+                                socket.send_to(answer, from).unwrap();
+                            }
+                            TunnResult::WriteToTunnelV4(inner, _) => {
+                                let port = |i| u16::from_be_bytes([inner[i], inner[i + 1]]);
+                                let address = |i: usize| {
+                                    Ipv4Addr::new(
+                                        inner[i],
+                                        inner[i + 1],
+                                        inner[i + 2],
+                                        inner[i + 3],
+                                    )
+                                };
+                                let from = SocketAddrV4::new(address(12), port(20));
+                                let to = SocketAddrV4::new(address(16), port(22));
+                                assert_eq!(*from.ip(), Ipv4Addr::new(10, 14, 0, 2));
+                                let content = datagram::unwrap(from, to, inner).unwrap();
+                                outside.send_to(content, to).unwrap();
+                                passed.fetch_add(1, Ordering::Relaxed);
+                                inner_at = Some(from);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Ok((length, SocketAddr::V4(from))) = outside.recv_from(&mut packet) {
+                        let mut inner = [0; MAX_PACKET];
+                        let to = inner_at.unwrap();
+                        let inner = datagram::wrap(from, to, 1, &packet[..length], &mut inner);
+                        if let TunnResult::WriteToNetwork(p) =
+                            tunnel.encapsulate(inner.unwrap(), &mut out)
+                        {
+                            socket.send_to(p, client_at.unwrap()).unwrap();
+                        }
+                    }
+                }
+            });
+            (server, count)
+        }
+
         #[test]
         fn test_carries_packets_and_switches_servers() {
             let stop = Arc::new(AtomicBool::new(false));
@@ -433,7 +687,15 @@ mod engine {
             ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let device = File::from(OwnedFd::from(device));
             let first = server();
-            let tunnel = Tunnel::start(device, identity.clone(), first.clone()).unwrap();
+            let hop = |server: &Server| Hop {
+                identity: identity.clone(),
+                server: server.clone(),
+            };
+            let single = |server: &Server| Route {
+                first: None,
+                exit: hop(server),
+            };
+            let tunnel = Tunnel::start(device, single(&first)).unwrap();
             let check = |content: u8| {
                 let started = Instant::now();
                 while tunnel.status().connected_since.is_none() {
@@ -446,12 +708,46 @@ mod engine {
                 assert_eq!(answer[..length], ipv4(content + 1));
             };
             check(1);
-            assert!(tunnel.is_target(&identity, &first));
-            tunnel.set_target(identity.clone(), server());
+            assert!(tunnel.is_target(&single(&first)));
+            let second = server();
+            tunnel.set_target(single(&second));
             assert_eq!(tunnel.status().connected_since, None);
             check(5);
             std::thread::sleep(TICK * 2);
             assert_eq!(tunnel.status().up_bytes, 21);
+
+            // the first one passes on what's for the second
+            let (relay, passed) = run_relay(stop.clone());
+            let double = Route {
+                first: Some(hop(&relay)),
+                exit: hop(&second),
+            };
+            assert_eq!(double.mtu(), 1300);
+            tunnel.set_target(double);
+            check(9);
+            assert!(passed.load(Ordering::Relaxed) >= 2);
+            std::thread::sleep(TICK * 2);
+            assert_eq!(tunnel.status().up_bytes, 21);
+
+            // and says which one is missing
+            let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let gone = Server {
+                port: silent.local_addr().unwrap().port(),
+                ..relay
+            };
+            let started = Instant::now();
+            tunnel.set_target(Route {
+                first: Some(hop(&gone)),
+                exit: hop(&second),
+            });
+            let error = loop {
+                if let Some(error) = tunnel.status().error {
+                    break error;
+                }
+                assert!(started.elapsed() < ANSWER_WITHIN * 2);
+                std::thread::sleep(TICK);
+            };
+            assert!(error.starts_with("First stop: "), "{error}");
             stop.store(true, Ordering::Relaxed);
         }
     }

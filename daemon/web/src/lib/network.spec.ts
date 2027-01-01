@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+    double_hint,
     find_locations,
     config_problem,
     is_address,
@@ -7,6 +8,7 @@ import {
     parse_site,
     rule_text,
     type Rule,
+    type Vpn,
 } from './network';
 
 const KEY = `${'A'.repeat(43)}=`;
@@ -41,6 +43,19 @@ describe('network', () => {
         expect(find(' states new')).toEqual(['a']);
         expect(find('sao')).toEqual(['b']);
         expect(find('york brazil')).toEqual([]);
+    });
+
+    it('warns about two servers of one company', () => {
+        const server = (host: string) => ({ host, name: '' });
+        const vpn = (is_double: boolean, first: string) =>
+            ({
+                is_double,
+                first_stop: server(first),
+                server: server('b.surfshark.com'),
+            }) as Vpn;
+        expect(double_hint(vpn(true, 'a.surfshark.com'))).toContain('Surfshark');
+        expect(double_hint(vpn(false, 'a.surfshark.com'))).toBeNull();
+        expect(double_hint(vpn(true, '192.0.2.1'))).toBeNull();
     });
 
     it('cleans up sites', () => {

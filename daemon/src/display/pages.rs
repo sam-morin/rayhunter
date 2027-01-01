@@ -907,6 +907,8 @@ mod tests {
             vpn: VpnInfo {
                 is_on: true,
                 kill_switch: true,
+                is_double: false,
+                first_stop: None,
                 state: VpnState::Connected,
                 server: Some(favorite("New York")),
                 files: vec![favorite("New York"), favorite("US-FREE#12")],
@@ -1137,6 +1139,14 @@ mod tests {
         save("place-none", render(Page::Place, &empty(), 0));
         save("vpn", render(Page::Vpn, &sample(), 0));
         save("vpn-none", render(Page::Vpn, &empty(), 0));
+        let mut double = sample();
+        double.vpn.is_double = true;
+        double.vpn.first_stop = Some(favorite("London"));
+        save("vpn-double", render(Page::Vpn, &double, 0));
+        save("vpn-double-menu", render_vpn_menu(&double, 1));
+        double.vpn.state = VpnState::Connecting;
+        double.vpn.connected_secs = None;
+        save("vpn-double-connecting", render(Page::Vpn, &double, 0));
         save("vpn-menu", render_vpn_menu(&sample(), 2));
         for (name, state) in [
             ("vpn-off", VpnState::Off),

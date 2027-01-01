@@ -10,7 +10,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use super::firewall::{HOTSPOT, JUMPS_V4, JUMPS_V6, Plan, TUNNEL};
-use super::wireguard::Identity;
+use super::tunnel::Route;
 use super::{PRIORITY, TABLE};
 
 const LEASES_PATH: &str = "/data/dnsmasq.leases";
@@ -200,7 +200,7 @@ impl System {
         let _ = self.run("ip", &format!("route flush table {TABLE}")).await;
     }
 
-    pub async fn open_tunnel(&self, identity: &Identity) -> Result<File, String> {
+    pub async fn open_tunnel(&self, route: &Route) -> Result<File, String> {
         #[cfg(test)]
         if self.fake.is_some() {
             self.run("tunnel", "open").await?;
@@ -218,19 +218,23 @@ impl System {
             }
         }
         let device = device.map_err(|e| format!("couldn't create the tunnel: {e}"))?;
-        let Identity { address, mtu, .. } = identity;
+        let address = route.exit.identity.address;
         self.run("ip", &format!("addr add {address}/32 dev {TUNNEL}"))
             .await?;
-        self.run("ip", &format!("link set dev {TUNNEL} mtu {mtu} up"))
-            .await?;
+        self.set_tunnel_mtu(route).await?;
         Ok(device)
     }
 
-    pub async fn has_tunnel_address(&self, identity: &Identity) -> bool {
+    pub async fn set_tunnel_mtu(&self, route: &Route) -> Result<(), String> {
+        let args = format!("link set dev {TUNNEL} mtu {} up", route.mtu());
+        self.run("ip", &args).await.map(|_| ())
+    }
+
+    pub async fn has_tunnel_address(&self, route: &Route) -> bool {
         let args = format!("-4 -o addr show dev {TUNNEL}");
         self.run("ip", &args)
             .await
-            .is_ok_and(|all| all.contains(&format!(" {}/32 ", identity.address)))
+            .is_ok_and(|all| all.contains(&format!(" {}/32 ", route.exit.identity.address)))
     }
 
     async fn has_fast_path(&self) -> bool {
