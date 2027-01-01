@@ -290,6 +290,9 @@ fn run_shutdown_thread(
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), RayhunterError> {
+    if std::env::args().skip(1).eq(["--splash", "orbic"]) {
+        return Ok(display::splash::run()?);
+    }
     rayhunter::init_logging(log::LevelFilter::Info);
     diagnostics::init();
 
@@ -406,6 +409,7 @@ async fn run_with_config(
             );
         }
         info!("Starting UI");
+        display::splash::finish().await;
 
         let update_ui = match &config.device {
             Device::Orbic | Device::Moxee => display::orbic::update_ui,

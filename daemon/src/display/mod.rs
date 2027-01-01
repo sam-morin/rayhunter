@@ -13,6 +13,7 @@ pub mod places;
 pub mod player;
 pub mod score;
 pub mod settings;
+pub mod splash;
 mod text;
 pub mod traffic;
 pub mod trail;

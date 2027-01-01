@@ -1,0 +1,22 @@
+#! /bin/sh
+# Goes on with the startup animation of the Orbic until Rayhunter is ready, see
+# daemon/src/display/splash.rs. It belongs right after start_qt.sh in rcS.d.
+
+DAEMON=/data/rayhunter/rayhunter-daemon
+
+# /data may not be mounted yet, and the startup must not wait for it
+wait_and_run() {
+    tries=0
+    while [ ! -x "$DAEMON" ]; do
+        tries=$((tries + 1))
+        [ "$tries" -gt 15 ] && return
+        sleep 1
+    done
+    # versions without this stop at once, as they don't take two arguments
+    exec "$DAEMON" --splash orbic
+}
+
+if [ "$1" = start ]; then
+    wait_and_run > /dev/null 2>&1 &
+fi
+exit 0
