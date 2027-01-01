@@ -5,6 +5,8 @@
     import { bytes_text, duration_text, signal_quality } from '$lib/format';
     import ScoreCard from './ScoreCard.svelte';
     import SignalCard from './SignalCard.svelte';
+    import EncountersCard from './EncountersCard.svelte';
+    import PlaceCard from './PlaceCard.svelte';
     import QuickActions from './QuickActions.svelte';
     import Stat from './Stat.svelte';
 
@@ -109,51 +111,7 @@
                 {/if}
             </section>
 
-            <section class="card">
-                <h2 class="mb-3 font-semibold">Place</h2>
-                {#if live.place}
-                    {@const place = live.place}
-                    <p class="text-xl font-semibold break-words">{place.name}</p>
-                    <p class="quiet mb-3 text-sm">
-                        {place.towers}
-                        {place.towers === 1 ? 'tower' : 'towers'} known here
-                    </p>
-                    {#if place.is_moving}
-                        <p class="text-sm">This place moves around, so no tower is unusual here.</p>
-                    {:else if place.is_learned}
-                        <p class="text-sm">Learned. You'll hear about unusual towers.</p>
-                    {:else}
-                        <p class="mb-1 text-sm">
-                            Still learning, {duration_text(place.learn_secs - place.watched_secs)} to
-                            go
-                        </p>
-                        <div class="h-2 rounded-full bg-gray-200 dark:bg-gray-800">
-                            <div
-                                class="h-2 rounded-full bg-blue-500"
-                                style="width: {Math.min(
-                                    100,
-                                    (place.watched_secs / place.learn_secs) * 100
-                                )}%"
-                            ></div>
-                        </div>
-                    {/if}
-                {:else}
-                    <p class="quiet text-sm">
-                        Not known right now. Your phone's location or the Wi-Fi networks nearby tell
-                        the device where it is.
-                    </p>
-                {/if}
-                {#if gps_mode !== GpsMode.Disabled}
-                    <p class="quiet mt-3 text-xs">
-                        {#if gps_data}
-                            {gps_mode === GpsMode.Fixed ? 'Fixed location' : 'Last location'}:
-                            {gps_data.latitude.toFixed(5)}, {gps_data.longitude.toFixed(5)}
-                        {:else}
-                            Waiting for a location
-                        {/if}
-                    </p>
-                {/if}
-            </section>
+            <PlaceCard place={live.place} {gps_mode} {gps_data} />
 
             <section class="card">
                 <h2 class="mb-3 font-semibold">Today</h2>
@@ -220,6 +178,10 @@
             </dl>
         </section>
     </div>
+
+    {#if live}
+        <EncountersCard />
+    {/if}
 
     {#if live && live.warnings.length > 0}
         <section class="card">

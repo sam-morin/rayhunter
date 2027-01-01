@@ -8,7 +8,8 @@ use serde::Serialize;
 use crate::display::DisplayState;
 use crate::display::live::{LiveData, Surroundings};
 use crate::display::pages::{band, carrier};
-use crate::display::places::LEARN_FOR;
+use crate::display::places::{LEARN_FOR, Mode, Place, Places};
+use crate::display::trail::TrailPoint;
 
 /// What's going on right now
 #[derive(Serialize)]
@@ -118,6 +119,77 @@ pub struct LiveWarning {
     pub message: String,
 }
 
+/// The modes to choose from
+#[derive(Serialize)]
+#[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
+pub struct Modes {
+    pub mode: Mode,
+    /// Whether the device seems to be elsewhere than the mode says
+    pub is_away: bool,
+    /// The places that the user named
+    pub places: Vec<LivePlace>,
+}
+
+impl Modes {
+    pub fn new(places: &Places) -> Self {
+        Modes {
+            mode: places.mode().clone(),
+            is_away: places.is_away(),
+            places: places.own_places().iter().map(LivePlace::from).collect(),
+        }
+    }
+}
+
+impl From<&Place> for LivePlace {
+    fn from(place: &Place) -> Self {
+        LivePlace {
+            towers: place.towers.len(),
+            watched_secs: place.watched_ms / 1000,
+            learn_secs: LEARN_FOR.as_secs(),
+            is_learned: place.is_learned(),
+            is_moving: place.is_moving(),
+            name: place.name.clone(),
+        }
+    }
+}
+
+/// What the map shows. Encounters and bookmarks have their own lists.
+#[derive(Serialize)]
+#[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
+pub struct Map {
+    /// Oldest first
+    pub points: Vec<TrailPoint>,
+    /// Where the phone is, unless it's been a while
+    pub here: Option<(f64, f64)>,
+    /// Where the places that the user named are, if that's known
+    pub places: Vec<MapPlace>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
+pub struct MapPlace {
+    pub name: String,
+    pub lat: f64,
+    pub lon: f64,
+}
+
+impl Map {
+    pub fn new(live: &LiveData, now: Instant) -> Self {
+        let places = live.places.own_places().iter();
+        Map {
+            points: live.trail.points(),
+            here: live.places.location(now),
+            places: places
+                .filter_map(|place| {
+                    let (lat, lon) = place.spot?;
+                    let name = place.name.clone();
+                    Some(MapPlace { name, lat, lon })
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Every tower that this device has used, and when it had no signal
 #[derive(Default, Serialize)]
 #[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
@@ -208,14 +280,7 @@ impl Live {
                     rsrp: neighbor.rsrp,
                 })
                 .collect(),
-            place: data.place.map(|place| LivePlace {
-                towers: place.towers.len(),
-                watched_secs: place.watched_ms / 1000,
-                learn_secs: LEARN_FOR.as_secs(),
-                is_learned: place.is_learned(),
-                is_moving: place.is_moving(),
-                name: place.name,
-            }),
+            place: data.place.as_ref().map(LivePlace::from),
             today: LiveToday {
                 recorded_secs: data.today.recorded_ms / 1000,
                 towers: data.today.towers.len(),

@@ -13,6 +13,8 @@ const GONE_AFTER: Duration = Duration::from_secs(2 * 60 * 60);
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Sign {
     Warning(EventType),
+    /// A connection to a tower that looks like a fake one
+    Encounter(EventType),
     /// A tower that's not normal at a place we know
     OddTower,
     /// A tower that's hardly known took over with a much stronger signal
@@ -27,6 +29,8 @@ impl Sign {
             Sign::Warning(EventType::Medium) => 45,
             Sign::Warning(EventType::Low) => 20,
             Sign::Warning(EventType::Informational) => 0,
+            Sign::Encounter(EventType::High) => 80,
+            Sign::Encounter(_) => 60,
             Sign::OddTower => 25,
             Sign::StrongTower => 15,
             Sign::Dropout => 5,
@@ -38,6 +42,7 @@ impl Sign {
             Sign::Warning(EventType::High) => "high warning",
             Sign::Warning(EventType::Medium) => "med warning",
             Sign::Warning(_) => "low warning",
+            Sign::Encounter(_) => "fake tower?",
             Sign::OddTower => "odd tower",
             Sign::StrongTower => "signal jump",
             Sign::Dropout => "dropout",
@@ -108,6 +113,11 @@ impl Signs {
                 None => reasons.push(reason),
             }
         }
+        // an encounter's points already include what's odd about its tower
+        let is_encounter = |reason: &Reason| matches!(reason.sign, Sign::Encounter(_));
+        if reasons.iter().any(is_encounter) {
+            reasons.retain(|r| !matches!(r.sign, Sign::OddTower | Sign::StrongTower));
+        }
         reasons.sort_by_key(|reason| std::cmp::Reverse(reason.points));
         let total = reasons.iter().map(|reason| reason.points).sum::<u32>();
         Score {
@@ -120,6 +130,20 @@ impl Signs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_encounter_includes_its_tower() {
+        let now = Instant::now();
+        let mut signs = Signs::default();
+        for sign in [
+            Sign::OddTower,
+            Sign::StrongTower,
+            Sign::Encounter(EventType::Medium),
+        ] {
+            signs.add(sign, now);
+        }
+        assert_eq!(signs.score(now).total, 60);
+    }
 
     #[test]
     fn test_score_adds_up_and_fades() {

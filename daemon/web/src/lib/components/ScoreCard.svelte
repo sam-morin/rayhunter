@@ -22,7 +22,7 @@
         },
         alarming: {
             title: 'Alarming',
-            text: 'Open the current recording to see why.',
+            text: 'The warnings further down tell why.',
             color: 'var(--color-critical)',
         },
     };

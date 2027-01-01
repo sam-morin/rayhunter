@@ -33,8 +33,9 @@ use crate::analysis::{AnalysisCtrlMessage, AnalysisWriter};
 use crate::cleanup::{StorageLimits, make_space};
 use crate::config::GpsMode;
 use crate::display;
+use crate::display::encounters::cell_key;
 use crate::display::live::SharedLiveData;
-use crate::display::traffic::pcap_message;
+use crate::display::traffic::{is_personal, pcap_message, summary};
 use crate::notifications::{Notification, NotificationType};
 use crate::qmdl_store::{FileKind, RecordingStore, RecordingStoreError};
 use crate::server::ServerState;
@@ -521,6 +522,7 @@ impl DiagTask {
             // Extract the latest packet timestamp from this container
             let mut latest_timestamp = None;
             let mut traffic = vec![];
+            let mut encounters = vec![];
             for (index, message) in container.messages().into_iter().enumerate() {
                 let Ok(message) = message else {
                     continue;
@@ -530,11 +532,20 @@ impl DiagTask {
                         latest_timestamp.max(Some(timestamp.to_datetime().timestamp()));
                 }
                 if let Some(live) = &self.live {
+                    let key = cell_key(&message);
+                    let now = Instant::now();
                     if let Some((ts_ms, message)) = pcap_message(&message) {
+                        if is_personal(&message) {
+                            let summary = summary(ts_ms, &message);
+                            encounters.extend(live.lock().add_message(key, summary, now));
+                        }
                         traffic.push((index, ts_ms, message));
                     }
                     for measurement in measurements::extract(message) {
-                        live.lock().add_measurement(measurement, Instant::now());
+                        let ts_ms = measurement.ts_ms;
+                        let mut live = live.lock();
+                        live.add_measurement(measurement, now);
+                        encounters.extend(live.find_encounters(ts_ms, now));
                     }
                 }
             }
@@ -553,7 +564,9 @@ impl DiagTask {
             };
             let max_type = warnings
                 .iter()
-                .map(|(_, event)| event.event_type)
+                .map(|(_, event)| event)
+                .chain(&encounters)
+                .map(|event| event.event_type)
                 .max()
                 .unwrap_or(EventType::Informational);
             self.update_live_storage(qmdl_store);
@@ -564,6 +577,9 @@ impl DiagTask {
                     let worst = caused.max_by_key(|(_, event)| event.event_type);
                     let warning = worst.map(|(_, event)| event.clone());
                     live.lock().traffic.add(ts_ms, message, warning);
+                }
+                for event in encounters {
+                    live.lock().list_warning(event, time.to_string());
                 }
                 for (_, event) in warnings {
                     live.lock().add_warning(event, time.to_string());

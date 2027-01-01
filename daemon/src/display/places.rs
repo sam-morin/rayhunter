@@ -13,6 +13,17 @@ pub const LEARN_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_TOWERS: usize = 40;
 const MAX_PLACES: usize = 30;
 const MAX_NETWORKS: usize = 40;
+/// For places that the user named, which don't move however many towers they have
+const MAX_OWN_TOWERS: usize = 500;
+const MAX_OWN_PLACES: usize = 10;
+/// How much fits on the device's screen
+const MAX_NAME_LEN: usize = 16;
+/// Places that are always there to choose
+const DEFAULT_PLACES: [&str; 2] = ["Home", "Work"];
+/// How far from a chosen place the device is surely elsewhere
+const AWAY_M: f64 = 1000.0;
+/// Going through the modes must not teach each of them the towers here
+const SETTLE_FOR: Duration = Duration::from_secs(10);
 /// Longer times without a reading don't count
 const LONGEST_STEP: Duration = Duration::from_secs(10);
 /// How far apart two locations can be at the same place
@@ -35,6 +46,30 @@ const COMMON_NETWORKS: [&str; 8] = [
     "verizon wi-fi",
 ];
 
+/// How to tell which towers are normal
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "name", rename_all = "snake_case")]
+#[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
+pub enum Mode {
+    /// Finds out by itself where the device is
+    #[default]
+    Auto,
+    /// Everything is new, so no tower is out of place
+    Travel,
+    /// The user says that the device is at this place
+    Place(String),
+}
+
+impl Mode {
+    pub fn name(&self) -> &str {
+        match self {
+            Mode::Auto => "Auto",
+            Mode::Travel => "Travel",
+            Mode::Place(name) => name,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Place {
     /// Its Wi-Fi network, the strongest one if the device wasn't connected
@@ -49,15 +84,50 @@ pub struct Place {
     /// Latitude and longitude
     #[serde(default)]
     pub spot: Option<(f64, f64)>,
+    /// Whether the user named it
+    #[serde(default)]
+    pub is_own: bool,
+    /// The place found by itself that this one started with
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 impl Place {
+    fn own(name: &str) -> Self {
+        Place {
+            name: name.to_string(),
+            is_own: true,
+            ..Default::default()
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.watched_ms == 0 && self.towers.is_empty()
+    }
+
+    /// Counts the time here. Returns whether the tower is unusual.
+    fn using(&mut self, plmn: &str, site: u32, step: Option<Duration>) -> bool {
+        if let Some(step) = step
+            && step <= LONGEST_STEP
+        {
+            self.watched_ms += step.as_millis() as u64;
+        }
+        if self.is_moving() || self.towers.iter().any(|(p, s)| p == plmn && *s == site) {
+            return false;
+        }
+        if self.towers.len() >= MAX_OWN_TOWERS {
+            self.towers.remove(0);
+        }
+        self.towers.push((plmn.to_string(), site));
+        self.is_learned() && !self.is_moving()
+    }
+
     pub fn is_learned(&self) -> bool {
         self.watched_ms >= LEARN_FOR.as_millis() as u64
     }
 
     pub fn is_moving(&self) -> bool {
-        self.towers.len() > MAX_TOWERS
+        !self.is_own && self.towers.len() > MAX_TOWERS
     }
 
     fn learn_networks(&mut self, networks: &[String]) {
@@ -80,11 +150,28 @@ fn is_common(network: &str) -> bool {
     COMMON_NETWORKS.iter().any(|name| network.starts_with(name))
 }
 
-fn distance_m(a: (f64, f64), b: (f64, f64)) -> f64 {
+pub fn distance_m(a: (f64, f64), b: (f64, f64)) -> f64 {
     const M_PER_DEGREE: f64 = 111_195.0;
     let east = (b.1 - a.1 + 540.0).rem_euclid(360.0) - 180.0;
     let east = east * a.0.to_radians().cos();
     (b.0 - a.0).hypot(east) * M_PER_DEGREE
+}
+
+/// What's saved about the modes
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Modes {
+    mode: Mode,
+    /// The places that the user named
+    places: Vec<Place>,
+}
+
+impl Default for Modes {
+    fn default() -> Self {
+        Modes {
+            mode: Mode::Auto,
+            places: DEFAULT_PLACES.map(Place::own).to_vec(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -103,6 +190,14 @@ pub struct Places {
     location: Option<(Instant, (f64, f64))>,
     last_reading: Option<Instant>,
     changed: bool,
+    modes: Modes,
+    modes_path: Option<PathBuf>,
+    modes_changed: bool,
+    mode_since: Option<Instant>,
+    /// Whether the device seems to be elsewhere than the chosen place
+    is_away: bool,
+    /// Where the device was when a place was chosen
+    chosen_at: Option<Place>,
 }
 
 impl Places {
@@ -114,16 +209,176 @@ impl Places {
             }),
             Err(_) => vec![],
         };
+        let modes_path = path.with_file_name("modes.json");
+        let modes = match std::fs::read(&modes_path) {
+            Ok(json) => serde_json::from_slice(&json).unwrap_or_else(|e| {
+                warn!("forgetting the modes, as {modes_path:?} is broken: {e}");
+                Modes::default()
+            }),
+            Err(_) => Modes::default(),
+        };
         Places {
             path: Some(path),
             places,
+            modes,
+            modes_path: Some(modes_path),
             ..Default::default()
         }
     }
 
     /// Where the device is, if that's known
     pub fn current(&self) -> Option<&Place> {
-        self.places.last().filter(|_| self.is_here)
+        match &self.modes.mode {
+            Mode::Auto => self.places.last().filter(|_| self.is_here),
+            Mode::Travel => None,
+            Mode::Place(_) => self.chosen().filter(|_| !self.is_away),
+        }
+    }
+
+    pub fn mode(&self) -> &Mode {
+        &self.modes.mode
+    }
+
+    /// Whether the device seems to be elsewhere than the mode says
+    pub fn is_away(&self) -> bool {
+        self.is_away
+    }
+
+    /// The places to choose from
+    pub fn own_places(&self) -> &[Place] {
+        &self.modes.places
+    }
+
+    fn chosen(&self) -> Option<&Place> {
+        let name = self.modes.mode.name();
+        self.modes.places.iter().find(|place| place.name == name)
+    }
+
+    /// Changes the mode, and adds the place if it's new.
+    pub fn set_mode(&mut self, mut mode: Mode, now: Instant) -> Result<(), &'static str> {
+        if let Mode::Place(name) = &mut mode {
+            *name = name.trim().to_string();
+            let places = &mut self.modes.places;
+            // also finds "home"
+            let same = places
+                .iter()
+                .find(|place| place.name.to_lowercase() == name.to_lowercase());
+            if let Some(place) = same {
+                *name = place.name.clone();
+            } else if name.is_empty() || name.chars().count() > MAX_NAME_LEN {
+                return Err("a name needs 1 to 16 characters");
+            } else if ["auto", "travel"].contains(&name.to_lowercase().as_str()) {
+                return Err("there's already a mode with this name");
+            } else if places.len() >= MAX_OWN_PLACES {
+                return Err("there are too many places, remove one first");
+            } else {
+                places.push(Place::own(name));
+            }
+        }
+        if mode == self.modes.mode {
+            return Ok(());
+        }
+        if self.modes.mode == Mode::Auto {
+            self.chosen_at = self.current().filter(|place| !place.is_moving()).cloned();
+        }
+        if mode == Mode::Auto {
+            self.chosen_at = None;
+        }
+        self.modes.mode = mode;
+        self.mode_since = Some(now);
+        self.modes_changed = true;
+        self.last_reading = None;
+        self.is_here = false;
+        self.is_away = false;
+        Ok(())
+    }
+
+    /// All modes to choose from
+    pub fn all_modes(&self) -> Vec<Mode> {
+        let places = self.modes.places.iter();
+        std::iter::once(Mode::Auto)
+            .chain(places.map(|place| Mode::Place(place.name.clone())))
+            .chain([Mode::Travel])
+            .collect()
+    }
+
+    /// Forgets what's normal at a place, and the place itself unless it's always
+    /// there to choose. Returns false if there's no such place.
+    pub fn forget(&mut self, name: &str, now: Instant) -> bool {
+        let places = &mut self.modes.places;
+        let Some(index) = places.iter().position(|place| place.name == name) else {
+            return false;
+        };
+        if DEFAULT_PLACES.contains(&name) {
+            places[index] = Place::own(name);
+        } else {
+            places.remove(index);
+            if self.modes.mode.name() == name {
+                let _ = self.set_mode(Mode::Auto, now);
+            }
+        }
+        // starting over doesn't mean to start with the same again
+        self.chosen_at = None;
+        self.last_reading = None;
+        self.modes_changed = true;
+        true
+    }
+
+    /// Like `using`, at the place that the user chose
+    fn using_chosen(&mut self, plmn: &str, site: u32, now: Instant) -> bool {
+        if self
+            .mode_since
+            .is_some_and(|at| now.duration_since(at) < SETTLE_FOR)
+        {
+            return false;
+        }
+        let spot = self.location(now);
+        let nearby = self.nearby(now);
+        let step = self.last_reading.replace(now);
+        let step = step.map(|at| now.duration_since(at));
+        let name = self.modes.mode.name().to_string();
+        let places = &mut self.modes.places;
+        let Some(index) = places.iter().position(|place| place.name == name) else {
+            return false;
+        };
+        // what it learned by itself here counts, but only for one place
+        if let Some(start) = self.chosen_at.take()
+            && places[index].is_empty()
+            && !places
+                .iter()
+                .any(|p| p.origin.as_ref() == Some(&start.name))
+        {
+            places[index] = Place {
+                name,
+                is_own: true,
+                origin: Some(start.name.clone()),
+                ..start
+            };
+        }
+        let place = &mut places[index];
+        let is_similar_here = is_similar(&place.networks, &nearby);
+        self.is_away = match (spot, place.spot) {
+            (Some(a), Some(b)) => distance_m(a, b) > AWAY_M,
+            _ => place.networks.len() >= 2 && nearby.len() >= 2 && !is_similar_here,
+        };
+        if self.is_away {
+            self.last_reading = None;
+            return false;
+        }
+        if place.networks.is_empty() || is_similar_here {
+            place.learn_networks(&nearby);
+        }
+        place.spot = place.spot.or(spot);
+        self.modes_changed = true;
+        place.using(plmn, site, step)
+    }
+
+    /// Networks of the last scan, unless it's been a while
+    fn nearby(&self, now: Instant) -> Vec<String> {
+        self.nearby
+            .as_ref()
+            .filter(|(at, _)| now.duration_since(*at) <= NEARBY_FOR)
+            .map_or(vec![], |(_, networks)| networks.clone())
     }
 
     pub fn connected(&mut self, network: Option<String>) {
@@ -151,18 +406,18 @@ impl Places {
         self.location.map(|(at, _)| now.duration_since(at))
     }
 
+    /// Where the phone is, unless it's been a while
+    pub fn location(&self, now: Instant) -> Option<(f64, f64)> {
+        self.location
+            .filter(|(at, _)| now.duration_since(*at) <= LOCATION_FOR)
+            .map(|(_, spot)| spot)
+    }
+
     /// Finds the place that the device is at, and makes it the last one.
     fn find(&mut self, now: Instant) {
         self.is_here = false;
-        let spot = self
-            .location
-            .filter(|(at, _)| now.duration_since(*at) <= LOCATION_FOR)
-            .map(|(_, spot)| spot);
-        let nearby = self
-            .nearby
-            .as_ref()
-            .filter(|(at, _)| now.duration_since(*at) <= NEARBY_FOR)
-            .map_or(vec![], |(_, networks)| networks.clone());
+        let spot = self.location(now);
+        let nearby = self.nearby(now);
         let has_stayed = self
             .similar_since
             .is_some_and(|at| now.duration_since(at) >= STAYED_FOR);
@@ -231,22 +486,25 @@ impl Places {
     /// Call this for each reading of the tower in use. Returns true once for each
     /// tower that's unusual here.
     pub fn using(&mut self, plmn: &str, site: u32, now: Instant) -> bool {
-        self.find(now);
+        match self.modes.mode {
+            Mode::Auto => self.find(now),
+            Mode::Travel => return false,
+            Mode::Place(_) => return self.using_chosen(plmn, site, now),
+        }
         let last_reading = self.last_reading.replace(now);
         let Some(place) = self.places.last_mut().filter(|_| self.is_here) else {
             return false;
         };
         self.changed = true;
-        if let Some(step) = last_reading.map(|at| now.duration_since(at))
-            && step <= LONGEST_STEP
-        {
-            place.watched_ms += step.as_millis() as u64;
+        place.using(plmn, site, last_reading.map(|at| now.duration_since(at)))
+    }
+
+    pub fn unsaved_modes(&mut self) -> Option<(PathBuf, Vec<u8>)> {
+        let path = self.modes_path.clone()?;
+        if !std::mem::take(&mut self.modes_changed) {
+            return None;
         }
-        if place.is_moving() || place.towers.iter().any(|(p, s)| p == plmn && *s == site) {
-            return false;
-        }
-        place.towers.push((plmn.to_string(), site));
-        place.is_learned() && !place.is_moving()
+        Some((path, serde_json::to_vec(&self.modes).ok()?))
     }
 
     /// What to save, if anything changed since the last call
@@ -299,6 +557,109 @@ mod tests {
         // another place has to be learned first
         assert!(!using(&mut places, "work", 4, now));
         assert!(using(&mut places, "home", 4, now));
+    }
+
+    fn home() -> Mode {
+        Mode::Place("Home".to_string())
+    }
+
+    #[test]
+    fn test_chosen_place_starts_with_what_was_learned() {
+        let mut places = Places::default();
+        let now = watch(&mut places, "my wifi", Instant::now(), 20);
+        places.set_mode(home(), now).unwrap();
+        // it goes on where it was
+        let now = watch(&mut places, "my wifi", now + SETTLE_FOR, 5);
+        assert_eq!(here(&places), Some("Home"));
+        assert!(places.current().unwrap().is_learned());
+        assert!(using(&mut places, "my wifi", 2, now));
+        // many towers don't make it a place that moves
+        for site in 100..200 {
+            assert!(using(&mut places, "my wifi", site, now));
+        }
+        // but only one place starts with it
+        places.set_mode(Mode::Auto, now).unwrap();
+        using(&mut places, "my wifi", 1, now);
+        assert_eq!(here(&places), Some("my wifi"));
+        places.set_mode(Mode::Place("Work".into()), now).unwrap();
+        using(&mut places, "my wifi", 1, now + SETTLE_FOR);
+        assert_eq!(places.current().unwrap().towers.len(), 1);
+        assert_eq!(places.current().unwrap().watched_ms, 0);
+    }
+
+    #[test]
+    fn test_going_through_the_modes() {
+        let now = Instant::now();
+        let mut places = Places::default();
+        places.set_mode(Mode::Place(" Cabin ".into()), now).unwrap();
+        let modes = places.all_modes();
+        let names: Vec<_> = modes.iter().map(Mode::name).collect();
+        assert_eq!(names, ["Auto", "Home", "Work", "Cabin", "Travel"]);
+        for mode in modes {
+            places.set_mode(mode, now).unwrap();
+            using(&mut places, "wifi", 1, now);
+        }
+        // nothing was learned on the way
+        assert!(places.own_places().iter().all(Place::is_empty));
+        for name in ["", "travel", "a very long name for a place"] {
+            assert!(places.set_mode(Mode::Place(name.into()), now).is_err());
+        }
+        places.set_mode(Mode::Place("home".into()), now).unwrap();
+        assert_eq!(places.mode(), &home());
+        assert_eq!(places.own_places().len(), 3);
+    }
+
+    #[test]
+    fn test_nothing_is_unusual_while_traveling() {
+        let mut places = Places::default();
+        let now = watch(&mut places, "home", Instant::now(), 25);
+        places.set_mode(Mode::Travel, now).unwrap();
+        for site in 2..50 {
+            assert!(!using(&mut places, "home", site, now + LEARN_FOR));
+        }
+        assert!(places.current().is_none());
+        // and it isn't learned either
+        places.set_mode(Mode::Auto, now).unwrap();
+        assert!(using(&mut places, "home", 2, now + LEARN_FOR));
+    }
+
+    #[test]
+    fn test_chosen_place_pauses_elsewhere() {
+        let mut places = Places::default();
+        let start = Instant::now();
+        places.set_mode(home(), start).unwrap();
+        places.scanned(names(&["a", "b", "c"]), start);
+        let now = watch(&mut places, "x", start + SETTLE_FOR, 25);
+        // other networks
+        places.scanned(names(&["d", "e", "f"]), now);
+        assert!(!using(&mut places, "x", 2, now));
+        assert!(places.is_away() && places.current().is_none());
+        places.scanned(names(&["c", "b", "g"]), now);
+        assert!(using(&mut places, "x", 2, now));
+        // the phone's location knows better than the networks
+        places.located(40.0, -75.0, now);
+        assert!(using(&mut places, "x", 3, now));
+        places.located(40.02, -75.0, now);
+        assert!(!using(&mut places, "x", 4, now));
+        places.located(40.005, -75.0, now);
+        assert!(using(&mut places, "x", 4, now));
+        assert!(!places.is_away());
+    }
+
+    #[test]
+    fn test_forgetting() {
+        let now = Instant::now();
+        let mut places = Places::default();
+        places.set_mode(Mode::Place("Cabin".into()), now).unwrap();
+        using(&mut places, "x", 1, now + SETTLE_FOR);
+        assert!(places.forget("Cabin", now));
+        assert!(!places.forget("Cabin", now));
+        assert_eq!(places.mode(), &Mode::Auto);
+        places.set_mode(home(), now).unwrap();
+        using(&mut places, "x", 1, now + SETTLE_FOR);
+        assert!(places.forget("Home", now));
+        assert_eq!(places.mode(), &home());
+        assert!(places.own_places()[0].is_empty());
     }
 
     #[test]
@@ -392,6 +753,13 @@ mod tests {
         let (path, json) = places.unsaved().unwrap();
         std::fs::write(&path, json).unwrap();
         assert_eq!(Places::load(path.clone()).places, places.places);
+        places
+            .set_mode(Mode::Place("Cabin".into()), Instant::now())
+            .unwrap();
+        let (modes_path, json) = places.unsaved_modes().unwrap();
+        std::fs::write(&modes_path, json).unwrap();
+        assert_eq!(Places::load(path.clone()).modes, places.modes);
+        std::fs::remove_file(&modes_path).unwrap();
         // what earlier versions saved
         let old = r#"[{"ssid":"home","watched_ms":5,"towers":[["311480",1]]}]"#;
         std::fs::write(&path, old).unwrap();

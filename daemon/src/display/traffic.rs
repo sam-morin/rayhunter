@@ -2,6 +2,7 @@
 //! the same ones as in the PCAP. To save work, they're only decoded once somebody
 //! looks at them.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,7 +11,7 @@ use rayhunter::analysis::analyzer::{Event, EventType};
 use rayhunter::analysis::information_element::{InformationElement, InformationElementError};
 use rayhunter::diag::Message;
 use rayhunter::gsmtap::{GsmtapMessage, GsmtapType, LteRrcSubtype, parser};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const MAX_MESSAGES: usize = 300;
 
@@ -84,7 +85,7 @@ pub struct TrafficList {
     pub messages: Vec<TrafficMessage>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
 pub enum Kind {
@@ -99,7 +100,7 @@ pub enum Kind {
     Other,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
 pub struct TrafficMessage {
     pub id: u64,
@@ -121,16 +122,16 @@ pub struct TrafficMessage {
 }
 
 /// Something worth knowing in a message
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
 pub struct Fact {
     /// Such as "release_cause"
-    pub key: &'static str,
+    pub key: Cow<'static, str>,
     /// As in the specification, such as "1" or "PLMNNotAllowed"
     pub value: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
 pub struct TrafficWarning {
     pub severity: EventType,
@@ -150,6 +151,14 @@ pub struct TrafficDetails {
 pub fn pcap_message(message: &Message) -> Option<(i64, GsmtapMessage)> {
     let (timestamp, message) = parser::parse(message.clone()).ok()??;
     Some((timestamp.to_datetime().timestamp_millis(), message))
+}
+
+/// Whether it's between this device and a tower, and not for everybody
+pub fn is_personal(message: &GsmtapMessage) -> bool {
+    !matches!(
+        message.header.gsmtap_type,
+        GsmtapType::LteRrc(LteRrcSubtype::BcchBch | LteRrcSubtype::BcchDlSch | LteRrcSubtype::PCCH)
+    )
 }
 
 impl Traffic {
@@ -251,8 +260,11 @@ fn bits(decoded: &str, field: &str) -> Option<u32> {
 
 fn facts(name: &str, decoded: &str) -> Vec<Fact> {
     let mut facts = vec![];
-    let mut add = |key, value: Option<String>| {
-        facts.extend(value.map(|value| Fact { key, value }));
+    let mut add = |key: &'static str, value: Option<String>| {
+        facts.extend(value.map(|value| Fact {
+            key: key.into(),
+            value,
+        }));
     };
     let plain = |field| value(decoded, field).map(str::to_string);
     let nas = |field| nas_value(decoded, field).map(str::to_string);
@@ -308,7 +320,18 @@ fn facts(name: &str, decoded: &str) -> Vec<Fact> {
 }
 
 fn describe(captured: &Captured) -> TrafficMessage {
-    let message = &captured.message;
+    TrafficMessage {
+        id: captured.id,
+        warning: captured.warning.as_ref().map(|event| TrafficWarning {
+            severity: event.event_type,
+            message: event.message.clone(),
+        }),
+        ..summary(captured.ts_ms, &captured.message)
+    }
+}
+
+/// What a message says, without an ID or warning
+pub fn summary(ts_ms: i64, message: &GsmtapMessage) -> TrafficMessage {
     let decoded = decode(message);
     let name = match (&decoded, message.header.gsmtap_type) {
         (_, GsmtapType::LteMacFramed) => Some("RandomAccess"),
@@ -329,8 +352,8 @@ fn describe(captured: &Captured) -> TrafficMessage {
         GsmtapType::LteRrc(LteRrcSubtype::UlCcch | LteRrcSubtype::UlDcch)
     );
     TrafficMessage {
-        id: captured.id,
-        ts_ms: captured.ts_ms,
+        id: 0,
+        ts_ms,
         uplink: is_up || message.header.uplink,
         kind,
         facts: match (name, &decoded) {
@@ -343,10 +366,7 @@ fn describe(captured: &Captured) -> TrafficMessage {
             None => kind != Kind::Broadcast,
         },
         name: name.map(str::to_string),
-        warning: captured.warning.as_ref().map(|event| TrafficWarning {
-            severity: event.event_type,
-            message: event.message.clone(),
-        }),
+        warning: None,
     }
 }
 
@@ -369,8 +389,10 @@ mod tests {
     }
 
     fn fact(key: &'static str, value: &str) -> Fact {
-        let value = value.to_string();
-        Fact { key, value }
+        Fact {
+            key: key.into(),
+            value: value.to_string(),
+        }
     }
 
     #[test]

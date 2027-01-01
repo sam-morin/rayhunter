@@ -23,7 +23,8 @@ use crate::display::generic_framebuffer::GenericFramebuffer;
 use crate::display::live::{Disk, SharedLiveData, Surroundings};
 use crate::display::pages::{
     Page, SETTINGS_ROWS, SIZE, Warning, render, render_alert, render_marked, render_menu_hint,
-    render_new_tower, render_settings, render_stealth_hint, render_unusual_tower,
+    render_mode_set, render_modes, render_new_tower, render_settings, render_stealth_hint,
+    render_unusual_tower,
 };
 use crate::display::settings::{ScreenSettings, SettingsStore, StayOn};
 use crate::stats::DiskStats;
@@ -45,6 +46,9 @@ const ALERT_FOR: Duration = Duration::from_secs(120);
 const NEW_TOWER_FOR: Duration = Duration::from_secs(6);
 /// How long settings can be changed after the last press
 const SETTINGS_FOR: Duration = Duration::from_secs(20);
+/// A mode is set this long after the last press
+const MODE_SETS_AFTER: Duration = Duration::from_secs(3);
+const MODE_SET_FOR: Duration = Duration::from_secs(2);
 const MARKED_FOR: Duration = Duration::from_secs(3);
 const POWER_HELD: Duration = Duration::from_secs(1);
 const SAME_POWER_PRESS: Duration = Duration::from_millis(200);
@@ -67,6 +71,9 @@ enum View {
     /// A tower that isn't normal at this place, until it's dismissed
     UnusualTower,
     Marked,
+    /// Choosing a mode, with the number of the chosen one
+    Modes(usize),
+    ModeSet,
     /// Tells how to end the stealth mode
     StealthHint,
     /// Tells how to use the device's own menu, which shows once it's used
@@ -94,6 +101,14 @@ struct Player {
     unusual_tower: bool,
     /// Whether to bookmark this moment
     wants_mark: bool,
+    /// How many modes there are, and the number of the current one
+    modes: (usize, usize),
+    /// While choosing a mode, its number. The one after the last mode opens the
+    /// device's own menu.
+    chosen_mode: Option<usize>,
+    /// The mode to set
+    wants_mode: Option<usize>,
+    mode_set_until: Option<Instant>,
     marked_until: Option<Instant>,
     stealth_hint_until: Option<Instant>,
     /// Whether to leave an empty, dark screen to the device's own software
@@ -126,6 +141,10 @@ impl Player {
             new_tower_until: None,
             unusual_tower: false,
             wants_mark: false,
+            modes: (1, 0),
+            chosen_mode: None,
+            wants_mode: None,
+            mode_set_until: None,
             marked_until: None,
             stealth_hint_until: None,
             must_blank: false,
@@ -168,6 +187,7 @@ impl Player {
         self.aside_until = Some(now + ASIDE_FOR);
         self.hint = hint;
         self.chosen_setting = None;
+        self.chosen_mode = None;
     }
 
     fn pressed(&mut self, event: KeyEvent, now: Instant) {
@@ -207,6 +227,7 @@ impl Player {
                         self.is_on = false;
                         self.turned_off_by_user = true;
                         self.chosen_setting = None;
+                        self.chosen_mode = None;
                     } else {
                         self.wake(now);
                     }
@@ -262,6 +283,7 @@ impl Player {
         self.secret_taps.clear();
         self.stealth_hint_until = None;
         self.chosen_setting = None;
+        self.chosen_mode = None;
         self.aside_until = None;
         self.menu_down_at = None;
         self.power_down_at = None;
@@ -280,7 +302,9 @@ impl Player {
 
     fn menu_tapped(&mut self, now: Instant) {
         self.last_used = now;
-        if let Some(row) = &mut self.chosen_setting {
+        if let Some(mode) = &mut self.chosen_mode {
+            *mode = (*mode + 1) % (self.modes.0 + 1);
+        } else if let Some(row) = &mut self.chosen_setting {
             *row = (*row + 1) % SETTINGS_ROWS;
         } else {
             self.page = self.page.next();
@@ -288,8 +312,22 @@ impl Player {
         }
     }
 
+    fn set_mode(&mut self, mode: usize, now: Instant) {
+        self.wants_mode = Some(mode);
+        self.mode_set_until = Some(now + MODE_SET_FOR);
+        self.next_page_at = now + ROTATE_EVERY;
+    }
+
     fn menu_held(&mut self, now: Instant) {
         self.last_used = now;
+        if let Some(mode) = self.chosen_mode.take() {
+            if mode < self.modes.0 {
+                self.set_mode(mode, now);
+            } else {
+                self.step_aside(now, true);
+            }
+            return;
+        }
         let Some(row) = self.chosen_setting else {
             match self.page {
                 Page::Settings => self.chosen_setting = Some(0),
@@ -297,7 +335,7 @@ impl Player {
                     self.wants_mark = true;
                     self.marked_until = Some(now + MARKED_FOR);
                 }
-                _ => self.step_aside(now, true),
+                _ => self.chosen_mode = Some(self.modes.1),
             }
             return;
         };
@@ -380,6 +418,25 @@ impl Player {
             self.aside_until = None;
             self.next_page_at = now + ROTATE_EVERY;
             self.last_used = now;
+        }
+        if let Some(mode) = self.chosen_mode {
+            // not while the button is down, as that may become a long press
+            let is_done = self.menu_down_at.is_none()
+                && now.duration_since(self.last_used) >= MODE_SETS_AFTER;
+            if !is_done {
+                return View::Modes(mode);
+            }
+            self.chosen_mode = None;
+            // the device's own menu only opens on purpose
+            if mode < self.modes.0 && mode != self.modes.1 {
+                self.set_mode(mode, now);
+            }
+        }
+        if let Some(until) = self.mode_set_until {
+            if now < until {
+                return View::ModeSet;
+            }
+            self.mode_set_until = None;
         }
         if let Some(row) = self.chosen_setting {
             if now.duration_since(self.last_used) < SETTINGS_FOR {
@@ -598,6 +655,9 @@ pub fn run_pages(
                     _ => None,
                 });
                 live.tick(now);
+                let modes = live.places.all_modes();
+                let current = modes.iter().position(|mode| mode == live.places.mode());
+                player.modes = (modes.len(), current.unwrap_or(0));
                 if std::mem::take(&mut live.found_new_tower) && player.settings.new_tower_popup {
                     player.new_tower = true;
                 }
@@ -613,6 +673,15 @@ pub fn run_pages(
             if std::mem::take(&mut player.wants_mark) {
                 let mark = live.lock().mark(now);
                 info!("bookmarked {mark:?}");
+            }
+            if let Some(index) = player.wants_mode.take() {
+                let places = &mut live.lock().places;
+                if let Some(mode) = places.all_modes().into_iter().nth(index) {
+                    info!("changing to the mode {}", mode.name());
+                    if let Err(e) = places.set_mode(mode, now) {
+                        warn!("couldn't change the mode: {e}");
+                    }
+                }
             }
             if std::mem::take(&mut player.settings_changed)
                 && let Err(e) = settings.set(player.settings).await
@@ -651,6 +720,8 @@ pub fn run_pages(
                     View::NewTower => render_new_tower(&data, frame),
                     View::UnusualTower => render_unusual_tower(&data, frame),
                     View::Marked => render_marked(&data),
+                    View::Modes(mode) => render_modes(&data, mode),
+                    View::ModeSet => render_mode_set(&data),
                     View::StealthHint => render_stealth_hint(),
                     View::MenuHint => render_menu_hint(),
                     View::Alert(event_type) => {
@@ -758,6 +829,13 @@ mod tests {
             self.wait(1)
         }
 
+        /// Holds Menu, goes to the last entry and chooses it.
+        fn open_own_menu(&mut self) -> View {
+            self.press(MENU, 800);
+            self.press(MENU, 100);
+            self.press(MENU, 800)
+        }
+
         fn warn(&mut self, event_type: EventType) -> View {
             self.player
                 .state_changed(DisplayState::WarningDetected { event_type }, self.now);
@@ -787,7 +865,7 @@ mod tests {
     fn test_long_press_gives_way_to_own_menu() {
         let mut test = Test::new();
         assert!(test.player.wants_grab());
-        assert_eq!(test.press(MENU, 800), View::MenuHint);
+        assert_eq!(test.open_own_menu(), View::MenuHint);
         assert!(!test.player.wants_grab());
         assert_eq!(test.press(MENU, 100), View::Aside);
         assert_eq!(test.wait(15_000), View::Aside);
@@ -795,6 +873,35 @@ mod tests {
         assert_eq!(test.wait(15_000), View::Aside);
         assert_eq!(test.wait(10_000), View::Page(Page::Home));
         assert!(test.player.wants_grab());
+    }
+
+    #[test]
+    fn test_choosing_a_mode() {
+        let mut test = Test::new();
+        test.player.modes = (4, 1);
+        test.press(MENU, 100);
+        // from any page, and it starts with the current one
+        assert_eq!(test.press(MENU, 800), View::Modes(1));
+        assert_eq!(test.press(MENU, 100), View::Modes(2));
+        assert_eq!(test.press(MENU, 100), View::Modes(3));
+        assert_eq!(test.wait(2_500), View::Modes(3));
+        assert_eq!(test.player.wants_mode, None);
+        // it sets itself
+        assert_eq!(test.wait(600), View::ModeSet);
+        assert_eq!(test.player.wants_mode.take(), Some(3));
+        test.player.modes.1 = 3;
+        assert_eq!(test.wait(2_000), View::Page(Page::Score));
+        // the last entry only opens when it's held
+        test.press(MENU, 800);
+        assert_eq!(test.press(MENU, 100), View::Modes(4));
+        assert_eq!(test.wait(3_000), View::Page(Page::Score));
+        assert_eq!(test.player.wants_mode, None);
+        // after it comes the first one, and holding doesn't wait
+        test.press(MENU, 800);
+        test.press(MENU, 100);
+        assert_eq!(test.press(MENU, 100), View::Modes(0));
+        assert_eq!(test.press(MENU, 800), View::ModeSet);
+        assert_eq!(test.player.wants_mode, Some(0));
     }
 
     #[test]
@@ -819,7 +926,7 @@ mod tests {
     #[test]
     fn test_alert_covers_own_menu() {
         let mut test = Test::new();
-        test.press(MENU, 800);
+        test.open_own_menu();
         assert_eq!(test.warn(EventType::Medium), View::Alert(EventType::Medium));
         assert_eq!(test.press(Key::Power, 100), View::MenuHint);
     }

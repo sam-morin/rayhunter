@@ -30,11 +30,13 @@ use crate::cleanup::StorageLimits;
 use crate::config::{GpsMode, UiLevel, parse_args, parse_config};
 use crate::diag::run_diag_read_thread;
 use crate::display::collection::Collection;
+use crate::display::encounters::Encounters;
 use crate::display::journal::Journal;
 use crate::display::live::SharedLiveData;
 use crate::display::places::Places;
 use crate::display::player::PageSources;
 use crate::display::settings::SettingsStore;
+use crate::display::trail::Trail;
 use crate::error::RayhunterError;
 use crate::gps::{get_gps, post_gps, post_owntracks};
 use crate::log_limit::run_log_limit_worker;
@@ -44,9 +46,10 @@ use crate::pcap::get_pcap;
 use crate::place_scan::run_place_scan_worker;
 use crate::qmdl_store::RecordingStore;
 use crate::server::{
-    ServerState, add_mark, debug_set_display_state, get_analyzers, get_config, get_live, get_marks,
-    get_qmdl, get_screen_settings, get_time, get_towers, get_traffic, get_traffic_details,
-    get_wifi_status, get_zip, scan_wifi, serve_static, set_config, set_recording_title,
+    ServerState, add_mark, clear_map, debug_set_display_state, forget_place, get_analyzers,
+    get_config, get_encounters, get_live, get_map, get_marks, get_modes, get_qmdl,
+    get_screen_settings, get_time, get_towers, get_traffic, get_traffic_details, get_wifi_status,
+    get_zip, scan_wifi, serve_static, set_config, set_mode, set_recording_title,
     set_screen_settings, set_time_offset, test_notification,
 };
 use crate::stats::{get_qmdl_manifest, get_system_stats, get_update_status};
@@ -102,6 +105,12 @@ fn get_router() -> AppRouter {
         .route("/api/screen-settings", post(set_screen_settings))
         .route("/api/recording-title/{name}", post(set_recording_title))
         .route("/api/live", get(get_live))
+        .route("/api/map", get(get_map))
+        .route("/api/clear-map", post(clear_map))
+        .route("/api/modes", get(get_modes))
+        .route("/api/mode", post(set_mode))
+        .route("/api/forget-place/{name}", post(forget_place))
+        .route("/api/encounters", get(get_encounters))
         .route("/api/traffic", get(get_traffic))
         .route("/api/traffic/{id}", get(get_traffic_details))
         .route("/api/towers", get(get_towers))
@@ -296,6 +305,8 @@ async fn run_with_config(
                 Collection::load(file("towers.json")),
                 journal,
                 Places::load(file("places.json")),
+                Encounters::load(file("encounters.json")),
+                Trail::load(file("trail.json")),
             )
         });
 

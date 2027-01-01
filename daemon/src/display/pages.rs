@@ -23,14 +23,14 @@ use crate::display::DisplayState;
 use crate::display::collection::SeenTower;
 use crate::display::journal::{Dropout, Today};
 use crate::display::live::Disk;
-use crate::display::places::Place;
+use crate::display::places::{Mode, Place};
 use crate::display::score::Score;
 use crate::display::settings::{ScreenSettings, Theme};
 
 mod extra;
 pub use extra::{
-    SETTINGS_ROWS, render_marked, render_new_tower, render_settings, render_stealth_hint,
-    render_unusual_tower,
+    SETTINGS_ROWS, render_marked, render_mode_set, render_modes, render_new_tower, render_settings,
+    render_stealth_hint, render_unusual_tower,
 };
 
 pub const SIZE: u32 = 128;
@@ -185,6 +185,11 @@ pub struct ScreenData {
     pub is_dropped: bool,
     /// Where the device is, if that's known
     pub place: Option<Place>,
+    pub mode: Mode,
+    /// All modes to choose from
+    pub modes: Vec<Mode>,
+    /// Whether the device seems to be elsewhere than the mode says
+    pub is_away: bool,
     /// How long ago a phone sent its location
     pub location_age: Option<Duration>,
     /// Whether a phone may send its location
@@ -920,12 +925,20 @@ mod tests {
             })
             .to_vec(),
             is_dropped: false,
+            mode: Mode::Auto,
+            modes: ["Home", "Work", "Cabin"]
+                .map(|name| Mode::Place(name.to_string()))
+                .into_iter()
+                .chain([Mode::Travel])
+                .collect(),
+            is_away: false,
             place: Some(Place {
                 name: "My home Wi-Fi".to_string(),
                 watched_ms: 30 * 60 * 60 * 1000,
                 towers: vec![("311480".to_string(), 1); 6],
                 networks: vec![String::new(); 23],
                 spot: Some((0.0, 0.0)),
+                ..Default::default()
             }),
             location_age: Some(Duration::from_secs(130)),
             uses_location: true,
@@ -981,6 +994,7 @@ mod tests {
                 towers: vec![("311480".to_string(), 1); 3],
                 networks: vec![String::new(); 9],
                 spot: None,
+                ..Default::default()
             }),
             location_age: None,
             ..sample()
@@ -1092,6 +1106,25 @@ mod tests {
         save("place", render(Page::Place, &sample(), 0));
         save("place-learning", render(Page::Place, &alarmed(), 0));
         save("place-none", render(Page::Place, &empty(), 0));
+        let mut picking = sample();
+        picking.modes.insert(0, Mode::Auto);
+        save("modes", render_modes(&picking, 2));
+        picking.mode = Mode::Place("Work".to_string());
+        save("mode-set", render_mode_set(&picking));
+        for (name, mode, is_away) in [
+            ("home", Mode::Place("Home".to_string()), false),
+            ("away", Mode::Place("Home".to_string()), true),
+            ("travel", Mode::Travel, false),
+        ] {
+            let mut data = sample();
+            data.mode = mode;
+            data.is_away = is_away;
+            data.place = data.place.filter(|_| name == "home").map(|place| Place {
+                name: "Home".to_string(),
+                ..place
+            });
+            save(&format!("place-{name}"), render(Page::Place, &data, 0));
+        }
         save("stealth", render_stealth_hint());
         save("collection", render(Page::Collection, &sample(), 0));
         save("today", render(Page::Today, &sample(), 0));
@@ -1115,6 +1148,12 @@ mod tests {
             save(&format!("{name}-radar"), render(Page::Radar, &data, 4));
             save(&format!("{name}-settings"), render_settings(&data, Some(2)));
         }
+        let encounter = warning(
+            EventType::High,
+            "20:31",
+            "Unusual tower asked for your ID, never proved itself",
+        );
+        save("encounter", render_alert(&encounter, 0));
         save("quiet", render(Page::Warnings, &sample(), 0));
         for frame in 0..24 {
             for (name, page) in [("radar", Page::Radar), ("hunt", Page::Hunt)] {

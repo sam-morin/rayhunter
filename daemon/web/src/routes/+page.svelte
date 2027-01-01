@@ -6,6 +6,7 @@
         get_update_status,
         get_gps,
         get_config,
+        GpsMode,
         type Config,
         type UpdateStatus,
         type GpsData,
@@ -28,6 +29,7 @@
     import ConfigForm from '$lib/components/ConfigForm.svelte';
     import LiveTab from '$lib/components/LiveTab.svelte';
     import LogView from '$lib/components/LogView.svelte';
+    import MapTab from '$lib/components/MapTab.svelte';
     import NoDiagMessagesAlert from '$lib/components/NoDiagMessagesAlert.svelte';
     import RecordingsTab from '$lib/components/RecordingsTab.svelte';
     import ThemeToggle from '$lib/components/ThemeToggle.svelte';
@@ -40,6 +42,11 @@
         { id: 'live', label: 'Live', icon: 'M2 12h4l3-8 5 16 3-8h5' },
         { id: 'recordings', label: 'Recordings', icon: 'M4 6h16M4 12h16M4 18h10' },
         { id: 'traffic', label: 'Traffic', icon: 'M7 20V4M3 8l4-4 4 4M17 4v16M13 16l4 4 4-4' },
+        {
+            id: 'map',
+            label: 'Map',
+            icon: 'M12 21s7-6.5 7-12a7 7 0 0 0-14 0c0 5.5 7 12 7 12ZM12 11.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z',
+        },
         {
             id: 'towers',
             label: 'Towers',
@@ -229,6 +236,8 @@
             <RecordingsTab {entries} {current_entry} {manager} {marks} />
         {:else if tab === 'traffic'}
             <TrafficTab is_recording={!!current_entry} has_pages={live !== null} />
+        {:else if tab === 'map'}
+            <MapTab uses_location={config?.gps_mode === GpsMode.Api} />
         {:else if tab === 'towers'}
             <TowersTab {towers} {marks} />
         {/if}
@@ -266,7 +275,7 @@
     aria-label="Pages"
 >
     {@render tab_links(
-        'flex flex-1 flex-col items-center gap-1 py-2 text-xs font-semibold',
+        'flex min-w-0 flex-1 flex-col items-center gap-1 py-2 text-[10px] font-semibold',
         'text-blue-600 dark:text-blue-400',
         'text-gray-500 dark:text-gray-400'
     )}

@@ -13,27 +13,28 @@ use wifi_station::WifiStatus;
 
 use crate::display::DisplayState;
 use crate::display::collection::Collection;
+use crate::display::encounters::{CellKey, Clue, Encounters, Whereabouts};
 use crate::display::journal::{Journal, Mark};
 use crate::display::pages::{GRAPH_SPAN, Neighbor, ScreenData, Storage, Tower, Warning};
-use crate::display::places::Places;
+use crate::display::places::{Mode, Places};
 use crate::display::score::{Sign, Signs};
 use crate::display::settings::ScreenSettings;
-use crate::display::traffic::Traffic;
+use crate::display::traffic::{Traffic, TrafficMessage};
+use crate::display::trail::{Trail, TrailPoint};
 
 /// Time between points of the signal graph
 const SIGNAL_INTERVAL: Duration = Duration::from_secs(5);
 const NEIGHBOR_MAX_AGE: Duration = Duration::from_secs(60);
 /// How much must be recorded to tell how fast the storage fills up
 const MEASURE_RATE_FOR: Duration = Duration::from_secs(10 * 60);
+/// Without a newer reading there's no signal
+const READING_MAX_AGE: Duration = Duration::from_secs(30);
 const MAX_WARNINGS: usize = 10;
 const MAX_TOWERS: usize = 256;
 /// How much stronger a tower must be than the last one to stand out
 const JUMP_DB: f32 = 20.0;
 /// A tower with fewer visits is hardly known
 const KNOWN_AFTER_VISITS: u32 = 3;
-
-/// PCI and EARFCN, which together tell nearby cells apart
-type CellKey = (u16, u32);
 
 #[derive(Default)]
 pub struct LiveData {
@@ -51,6 +52,8 @@ pub struct LiveData {
     pub journal: Journal,
     pub places: Places,
     pub traffic: Traffic,
+    pub encounters: Encounters,
+    pub trail: Trail,
     signs: Signs,
     /// Site and signal of the last reading
     last_serving: Option<(Instant, u32, f32)>,
@@ -88,8 +91,16 @@ pub struct Surroundings {
 pub struct SharedLiveData(Arc<Mutex<LiveData>>);
 
 impl SharedLiveData {
-    pub fn new(collection: Collection, journal: Journal, places: Places) -> Self {
+    pub fn new(
+        collection: Collection,
+        journal: Journal,
+        places: Places,
+        encounters: Encounters,
+        trail: Trail,
+    ) -> Self {
         let live = LiveData {
+            trail,
+            encounters,
             collection,
             journal,
             places,
@@ -152,12 +163,42 @@ impl LiveData {
         self.bytes_per_hour
     }
 
-    /// Bookmarks this moment.
-    pub fn mark(&mut self, now: Instant) -> Mark {
-        let ts_ms = match self.last_ts_ms {
+    /// The time by the recording's clock, if there's a recording
+    fn modem_ms(&self, now: Instant) -> i64 {
+        match self.last_ts_ms {
             Some((at, ts_ms)) => ts_ms + now.duration_since(at).as_millis() as i64,
             None => rayhunter::clock::get_adjusted_now().timestamp_millis(),
-        };
+        }
+    }
+
+    /// Adds where the phone is, and how well the tower is heard there.
+    pub fn located(&mut self, latitude: f64, longitude: f64, now: Instant) {
+        self.places.located(latitude, longitude, now);
+        // without a recording, nobody knows about the signal
+        if self.recording_since.is_none() {
+            return;
+        }
+        let signal = self
+            .signal
+            .last()
+            .filter(|(at, _)| now.duration_since(*at) <= READING_MAX_AGE);
+        let tower = self
+            .serving
+            .filter(|_| signal.is_some())
+            .and_then(|key| self.towers.get(&key));
+        self.trail.add(TrailPoint {
+            ts_ms: self.modem_ms(now),
+            lat: latitude,
+            lon: longitude,
+            rsrp: signal.map(|(_, rsrp)| *rsrp),
+            plmn: tower.map(|tower| tower.plmn.clone()),
+            site: tower.map(|tower| tower.cell >> 8),
+        });
+    }
+
+    /// Bookmarks this moment.
+    pub fn mark(&mut self, now: Instant) -> Mark {
+        let ts_ms = self.modem_ms(now);
         let tower = self.serving.and_then(|key| self.towers.get(&key));
         let mark = Mark {
             recording: self.recording.clone(),
@@ -176,6 +217,9 @@ impl LiveData {
             self.collection.unsaved(),
             self.journal.unsaved(),
             self.places.unsaved(),
+            self.places.unsaved_modes(),
+            self.trail.unsaved(Instant::now()),
+            self.encounters.unsaved(),
         ]
         .into_iter()
         .flatten()
@@ -183,7 +227,8 @@ impl LiveData {
     }
 
     pub fn add_measurement(&mut self, measurement: Measurement, now: Instant) {
-        self.last_ts_ms = Some((now, measurement.ts_ms));
+        let ts_ms = measurement.ts_ms;
+        self.last_ts_ms = Some((now, ts_ms));
         match measurement.reading {
             Reading::Cell {
                 plmn,
@@ -215,6 +260,8 @@ impl LiveData {
                     if self.places.using(plmn, site, now) {
                         self.found_unusual_tower = true;
                         self.signs.add(Sign::OddTower, now);
+                        self.encounters
+                            .stands_out(plmn, site, Clue::UnusualTower, ts_ms);
                     }
                     let visits = self
                         .collection
@@ -227,6 +274,8 @@ impl LiveData {
                         && visits < KNOWN_AFTER_VISITS
                     {
                         self.signs.add(Sign::StrongTower, now);
+                        self.encounters
+                            .stands_out(plmn, site, Clue::SignalJump, ts_ms);
                     }
                     self.last_serving = Some((now, site, signal.rsrp));
                     self.journal.signal(Some((plmn, site)), signal.rsrp, now);
@@ -258,10 +307,46 @@ impl LiveData {
         }
     }
 
+    /// Adds a message between the device and a tower, from the cell with this key
+    /// if it's known. Returns suspicious encounters, as warnings.
+    pub fn add_message(
+        &mut self,
+        key: Option<CellKey>,
+        message: TrafficMessage,
+        now: Instant,
+    ) -> Vec<Event> {
+        let ts_ms = message.ts_ms;
+        self.encounters.add(key, message);
+        self.find_encounters(ts_ms, now)
+    }
+
+    /// Call this after adding measurements.
+    pub fn find_encounters(&mut self, ts_ms: i64, now: Instant) -> Vec<Event> {
+        let whereabouts = || Whereabouts {
+            place: match self.places.mode() {
+                Mode::Travel => Some("Travel".to_string()),
+                _ => self.places.current().map(|place| place.name.clone()),
+            },
+            location: self.places.location(now),
+            recording: self.recording.clone(),
+        };
+        self.encounters.judge(ts_ms, &self.towers, whereabouts);
+        let found = self.encounters.take_found();
+        for event in &found {
+            self.signs.add(Sign::Encounter(event.event_type), now);
+        }
+        found
+    }
+
     pub fn add_warning(&mut self, event: Event, time: String) {
-        self.warning_count += 1;
         self.signs
             .add(Sign::Warning(event.event_type), Instant::now());
+        self.list_warning(event, time);
+    }
+
+    /// Lists a warning that the score already knows about.
+    pub fn list_warning(&mut self, event: Event, time: String) {
+        self.warning_count += 1;
         self.journal.warning();
         // the same thing often happens many times in a row
         if let Some(last) = self.warnings.first_mut()
@@ -331,6 +416,9 @@ impl LiveData {
             dropouts: self.journal.latest_dropouts(4),
             is_dropped: self.journal.is_dropped(),
             place: self.places.current().cloned(),
+            mode: self.places.mode().clone(),
+            modes: self.places.all_modes(),
+            is_away: self.places.is_away(),
             location_age: self.places.location_age(now),
             uses_location: surroundings.uses_location,
             score: self.signs.score(now),
@@ -500,6 +588,29 @@ mod tests {
         assert_eq!(mark.recording.as_deref(), Some("123"));
         assert_eq!(live.journal.marks(), [mark]);
         assert_eq!(snapshot(&live, start).today.marks, 1);
+    }
+
+    #[test]
+    fn test_trail_has_the_signal_at_each_location() {
+        let start = Instant::now();
+        let mut live = LiveData::default();
+        live.located(40.0, -75.0, start);
+        assert!(live.trail.points().is_empty());
+        live.recording_started(None, start);
+        let reading = Reading::Cell {
+            plmn: "311-480".to_string(),
+            tac: 1,
+            cell: 5 << 8,
+            pci: 1,
+            earfcn: 5230,
+        };
+        live.add_measurement(measurement(reading), start);
+        live.add_measurement(measurement(Reading::Serving(signal(1, -90.0))), start);
+        live.located(40.0, -75.0, start);
+        live.located(40.0, -75.0, start + READING_MAX_AGE * 2);
+        let points = live.trail.points();
+        assert_eq!((points[0].site, points[0].rsrp), (Some(5), Some(-90.0)));
+        assert_eq!((points[1].site, points[1].rsrp), (None, None));
     }
 
     #[test]

@@ -210,8 +210,7 @@ async fn use_location(state: &ServerState, gps_data: GpsData) -> Result<(), (Sta
     if let Some(live) = &state.live_data {
         let now = std::time::Instant::now();
         let mut live = live.lock();
-        live.places
-            .located(gps_data.latitude, gps_data.longitude, now);
+        live.located(gps_data.latitude, gps_data.longitude, now);
     }
 
     // Update in-memory state for GET /api/gps

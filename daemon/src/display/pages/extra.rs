@@ -4,7 +4,7 @@ use qrcodegen::{QrCode, QrCodeEcc};
 use wifi_station::WifiState;
 
 use super::*;
-use crate::display::places::LEARN_FOR;
+use crate::display::places::{LEARN_FOR, Mode};
 
 pub const SETTINGS_ROWS: usize = 9;
 
@@ -345,12 +345,31 @@ pub(super) fn score(canvas: &mut Canvas, data: &ScreenData) {
 /// Where the device is, and how well it knows that place
 pub(super) fn place(canvas: &mut Canvas, data: &ScreenData) {
     canvas.header("PLACE", BLUE, data);
+    canvas.text_center("hold Menu: modes", 110, &FONT_5X8, YELLOW);
     let phone = match data.location_age {
         _ if !data.uses_location => "off".to_string(),
         None => "waiting".to_string(),
         Some(age) if age.as_secs() < 60 => "just now".to_string(),
         Some(age) => format!("{} ago", duration_text(age)),
     };
+    if data.mode == Mode::Travel || data.is_away {
+        let lines = if data.is_away {
+            [
+                "You seem to be away.",
+                "It learns again once",
+                "you're back.",
+            ]
+        } else {
+            ["Every tower is new,", "so none is odd.", "Learns nothing."]
+        };
+        canvas.text(data.mode.name(), 5, 20, &FONT_7X13_BOLD, TEXT);
+        for (i, line) in lines.into_iter().enumerate() {
+            canvas.text(line, 5, 40 + i as i32 * 11, &FONT_6X10, DIM);
+        }
+        canvas.text("phone GPS", 5, 90, &FONT_6X10, DIM);
+        canvas.text_right(&phone, W - 5, 90, &FONT_6X10, TEXT);
+        return;
+    }
     let Some(place) = &data.place else {
         canvas.text_center("On the move", 34, &FONT_7X13_BOLD, TEXT);
         canvas.text_center("or a new place.", 52, &FONT_6X10, DIM);
@@ -361,6 +380,10 @@ pub(super) fn place(canvas: &mut Canvas, data: &ScreenData) {
     };
     for line in wrap(&place.name, 17, 1) {
         canvas.text(&line, 5, 20, &FONT_7X13_BOLD, TEXT);
+    }
+    // while learning, the line has no room for it
+    if data.mode == Mode::Auto && place.is_learned() {
+        canvas.text_right("auto", W - 5, 35, &FONT_5X8, DIM);
     }
     let hour = 60 * 60 * 1000;
     let hours = place.watched_ms / hour;
@@ -474,6 +497,58 @@ pub fn render_settings(data: &ScreenData, chosen: Option<usize>) -> Canvas {
     canvas.text_center(hint, 110, &FONT_5X8, YELLOW);
     canvas.dots(Page::Settings);
     canvas.themed(settings.theme)
+}
+
+/// The list of modes, and the device's own menu after them
+pub fn render_modes(data: &ScreenData, chosen: usize) -> Canvas {
+    const SHOWN: usize = 6;
+    let mut canvas = Canvas::new(BACKGROUND);
+    canvas.header("WHERE ARE YOU?", BLUE, data);
+    let first = (chosen + 1).saturating_sub(SHOWN);
+    for i in (first..=data.modes.len()).take(SHOWN) {
+        let y = 18 + (i - first) as i32 * 14;
+        let is_chosen = i == chosen;
+        if is_chosen {
+            canvas.rect(2, y, W - 4, 14, BLUE);
+        }
+        let mode = data.modes.get(i);
+        let name = mode.map_or("Orbic menu", Mode::name);
+        let color = match mode {
+            _ if is_chosen => BACKGROUND,
+            Some(_) => TEXT,
+            None => DIM,
+        };
+        canvas.text(name, 6, y + 1, &FONT_7X13_BOLD, color);
+        if mode == Some(&data.mode) {
+            canvas.text_right("now", W - 6, y + 2, &FONT_6X10, color);
+        }
+    }
+    let hint = if chosen == data.modes.len() {
+        "hold to open"
+    } else {
+        "sets itself in 3 seconds"
+    };
+    canvas.text_center("tap: next   hold: choose", 106, &FONT_5X8, YELLOW);
+    canvas.text_center(hint, 116, &FONT_5X8, DIM);
+    canvas.themed(data.settings.theme)
+}
+
+/// Confirms the mode
+pub fn render_mode_set(data: &ScreenData) -> Canvas {
+    let mut canvas = Canvas::new(BACKGROUND);
+    let text = match data.mode {
+        Mode::Auto => ["Finds out by itself", "where you are."],
+        Mode::Travel => ["No tower is odd", "while you travel."],
+        Mode::Place(_) => ["Learns the towers here", "and spots odd ones."],
+    };
+    canvas.text_center("mode", 26, &FONT_6X10, DIM);
+    for line in wrap(data.mode.name(), 12, 2).iter().take(1) {
+        canvas.text_center(line, 42, &FONT_10X20, GREEN);
+    }
+    for (i, line) in text.into_iter().enumerate() {
+        canvas.text_center(line, 74 + i as i32 * 12, &FONT_5X8, TEXT);
+    }
+    canvas.themed(data.settings.theme)
 }
 
 /// Celebrates a tower that was never seen before.

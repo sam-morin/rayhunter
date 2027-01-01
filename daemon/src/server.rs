@@ -32,11 +32,13 @@ use crate::analysis::{AnalysisCtrlMessage, AnalysisStatus};
 use crate::config::{Config, GpsMode};
 use crate::diag::DiagDeviceCtrlMessage;
 use crate::display::DisplayState;
+use crate::display::encounters::Encounter;
 use crate::display::journal::Mark;
 use crate::display::live::SharedLiveData;
+use crate::display::places::Mode;
 use crate::display::settings::{ScreenSettings, SettingsStore};
 use crate::display::traffic::{TrafficDetails, TrafficList};
-use crate::display::web::{Live, Towers};
+use crate::display::web::{Live, Map, Modes, Towers};
 use crate::gps::GpsData;
 use crate::notifications::DEFAULT_NOTIFICATION_TIMEOUT;
 use crate::pcap::{generate_pcap_data, load_gps_records_for_entry};
@@ -529,6 +531,132 @@ pub async fn scan_wifi(
     Ok(Json(networks))
 }
 
+fn no_pages() -> (StatusCode, String) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "this needs the UI level \"Pages\"".to_string(),
+    )
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    get,
+    path = "/api/map",
+    tag = "Statistics",
+    responses(
+        (status = StatusCode::OK, description = "Success", body = Map),
+        (status = StatusCode::SERVICE_UNAVAILABLE, description = "The device's screen doesn't show pages")
+    ),
+    summary = "Get the map",
+    description = "Show where the device has been, with the tower and signal there. Needs a phone that sends its location."
+))]
+pub async fn get_map(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<Map>, (StatusCode, String)> {
+    let live = state.live_data.as_ref().ok_or_else(no_pages)?;
+    Ok(Json(Map::new(&live.lock(), std::time::Instant::now())))
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    post,
+    path = "/api/clear-map",
+    tag = "Statistics",
+    responses(
+        (status = StatusCode::OK, description = "Success"),
+        (status = StatusCode::SERVICE_UNAVAILABLE, description = "The device's screen doesn't show pages")
+    ),
+    summary = "Clear the map",
+    description = "Forget where the device has been. Recordings keep the locations that they have."
+))]
+pub async fn clear_map(State(state): State<Arc<ServerState>>) -> Result<(), (StatusCode, String)> {
+    let live = state.live_data.as_ref().ok_or_else(no_pages)?;
+    live.lock().trail.clear();
+    Ok(())
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    get,
+    path = "/api/modes",
+    tag = "Configuration",
+    responses(
+        (status = StatusCode::OK, description = "Success", body = Modes),
+        (status = StatusCode::SERVICE_UNAVAILABLE, description = "The device's screen doesn't show pages")
+    ),
+    summary = "Get modes",
+    description = "Show the mode, which tells where the device is, and the places to choose from."
+))]
+pub async fn get_modes(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<Modes>, (StatusCode, String)> {
+    let live = state.live_data.as_ref().ok_or_else(no_pages)?;
+    Ok(Json(Modes::new(&live.lock().places)))
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    post,
+    path = "/api/mode",
+    tag = "Configuration",
+    request_body(content = Mode),
+    responses(
+        (status = StatusCode::OK, description = "Success", body = Modes),
+        (status = StatusCode::BAD_REQUEST, description = "The name can't be used"),
+        (status = StatusCode::SERVICE_UNAVAILABLE, description = "The device's screen doesn't show pages")
+    ),
+    summary = "Set mode",
+    description = "Tell where the device is. A place with a new name is added."
+))]
+pub async fn set_mode(
+    State(state): State<Arc<ServerState>>,
+    Json(mode): Json<Mode>,
+) -> Result<Json<Modes>, (StatusCode, String)> {
+    let live = state.live_data.as_ref().ok_or_else(no_pages)?;
+    let mut live = live.lock();
+    let result = live.places.set_mode(mode, std::time::Instant::now());
+    result.map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+    Ok(Json(Modes::new(&live.places)))
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    post,
+    path = "/api/forget-place/{name}",
+    tag = "Configuration",
+    responses(
+        (status = StatusCode::OK, description = "Success", body = Modes),
+        (status = StatusCode::NOT_FOUND, description = "No such place"),
+        (status = StatusCode::SERVICE_UNAVAILABLE, description = "The device's screen doesn't show pages")
+    ),
+    params(
+        ("name" = String, Path, description = "Name of the place")
+    ),
+    summary = "Forget a place",
+    description = "Forget which towers are normal at a place. Except for Home and Work, this removes the place too."
+))]
+pub async fn forget_place(
+    State(state): State<Arc<ServerState>>,
+    Path(name): Path<String>,
+) -> Result<Json<Modes>, (StatusCode, String)> {
+    let live = state.live_data.as_ref().ok_or_else(no_pages)?;
+    let mut live = live.lock();
+    if !live.places.forget(&name, std::time::Instant::now()) {
+        return Err((StatusCode::NOT_FOUND, "there's no such place".to_string()));
+    }
+    Ok(Json(Modes::new(&live.places)))
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    get,
+    path = "/api/encounters",
+    tag = "Statistics",
+    responses(
+        (status = StatusCode::OK, description = "Success", body = [Encounter])
+    ),
+    summary = "Get suspicious encounters",
+    description = "List the connections to towers that looked like fake ones, latest first."
+))]
+pub async fn get_encounters(State(state): State<Arc<ServerState>>) -> Json<Vec<Encounter>> {
+    let live = state.live_data.as_ref();
+    Json(live.map_or_else(Vec::new, |live| live.lock().encounters.latest()))
+}
+
 #[derive(Deserialize)]
 pub struct TrafficQuery {
     /// Only messages with a higher ID
@@ -561,10 +689,7 @@ pub async fn get_traffic(
     State(state): State<Arc<ServerState>>,
     Query(query): Query<TrafficQuery>,
 ) -> Result<Json<TrafficList>, (StatusCode, String)> {
-    let live = state.live_data.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "traffic needs the UI level \"Pages\"".to_string(),
-    ))?;
+    let live = state.live_data.as_ref().ok_or_else(no_pages)?;
     let decode = live.lock().traffic.after(query.after);
     let list = tokio::task::spawn_blocking(decode).await;
     list.map(Json).map_err(decoding_failed)

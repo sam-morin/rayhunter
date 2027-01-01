@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 mod buttons;
 pub mod collection;
+pub mod encounters;
 mod generic_framebuffer;
 pub mod journal;
 pub mod live;
@@ -13,6 +14,7 @@ pub mod score;
 pub mod settings;
 mod text;
 pub mod traffic;
+pub mod trail;
 pub mod web;
 
 pub mod headless;
