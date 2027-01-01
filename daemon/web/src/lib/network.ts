@@ -70,8 +70,41 @@ export interface Firewall {
     hide_on_wifi: boolean;
 }
 
+/** The Wi-Fi for the user's own devices. Its password never leaves the device. */
+export interface Hotspot {
+    name: string;
+    /** How long until the old name and password return, unless the new ones are kept */
+    undo_secs: number | null;
+}
+
+export interface Guest {
+    mac: string;
+    name: string | null;
+    /** Whether they got past the welcome page */
+    is_welcomed: boolean;
+    /** Null without a limit */
+    left_secs: number | null;
+}
+
+export interface GuestWifi {
+    is_on: boolean;
+    state: 'off' | 'starting' | 'on' | 'failed';
+    error: string | null;
+    name: string;
+    /** Null if anybody can join */
+    password: string | null;
+    message: string;
+    /** What guests must enter on the welcome page, if anything */
+    code: string | null;
+    /** How long each guest may stay, if that's limited */
+    limit_mins: number | null;
+    guests: Guest[];
+}
+
 export interface Network {
     vpn: Vpn;
+    hotspot: Hotspot;
+    guest: GuestWifi;
     devices: Device[];
     firewall: Firewall;
     /** How long until the last change undoes itself, unless it's kept */
@@ -95,6 +128,17 @@ export const add_vpn_config = (config: string, name: string) =>
     send('POST', '/vpn-config', { config, name: name || null });
 export const remove_vpn_config = (host: string) =>
     send('DELETE', `/vpn-config/${encodeURIComponent(host)}`);
+export const set_hotspot = (hotspot: { name: string; password?: string }) =>
+    send('POST', '/hotspot', hotspot);
+export const keep_hotspot = () => send('POST', '/hotspot/keep');
+export const undo_hotspot = () => send('POST', '/hotspot/undo');
+export const set_guest_wifi = (
+    guest: Partial<
+        Pick<GuestWifi, 'is_on' | 'name' | 'password' | 'message' | 'code' | 'limit_mins'>
+    >
+) => send('POST', '/guest', guest);
+/** Sends them back to the welcome page */
+export const remove_guest = (mac: string) => send('DELETE', `/guest/${encodeURIComponent(mac)}`);
 export async function get_locations(): Promise<VpnLocation[]> {
     return JSON.parse(await req('GET', '/api/network/locations'));
 }
@@ -141,6 +185,24 @@ export function config_problem(config: string): string | null {
     if (!has('PublicKey', key)) return "The server's public key is missing or incomplete.";
     if (!has('Endpoint', '\\S+:\\d+')) return "The server's address is missing.";
     if (!has('Address', '.+')) return 'Your address in the VPN is missing.';
+    return null;
+}
+
+/** Tells what's wrong with the name of a Wi-Fi network, or null if nothing is */
+export function wifi_name_problem(name: string): string | null {
+    if (name.trim() === '') return 'Enter a name.';
+    if (name !== name.trim()) return "The name can't start or end with a space.";
+    // the limit is in bytes, and an emoji has several
+    if (new TextEncoder().encode(name).length > 32) return 'This name is too long.';
+    return null;
+}
+
+export function wifi_password_problem(password: string): string | null {
+    if (password.length < 8) return 'The password needs at least 8 characters.';
+    if (password.length > 63) return 'The password can have up to 63 characters.';
+    if (!/^[ -~]+$/.test(password)) {
+        return 'Use only plain letters, numbers and symbols in the password.';
+    }
     return null;
 }
 

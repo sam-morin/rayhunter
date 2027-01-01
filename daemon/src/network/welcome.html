@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>{{NAME}}</title>
+        <style>
+            :root {
+                color-scheme: light dark;
+                --page: #e3eef2;
+                --card: #fff;
+                --text: #071c28;
+                --quiet: #55717e;
+                --line: #86a4b1;
+            }
+            @media (prefers-color-scheme: dark) {
+                :root {
+                    --page: #03111a;
+                    --card: #071c28;
+                    --text: #e3eef2;
+                    --quiet: #86a4b1;
+                    --line: #35525f;
+                }
+            }
+            * {
+                box-sizing: border-box;
+            }
+            body {
+                display: grid;
+                min-height: 100vh;
+                margin: 0;
+                padding: 20px;
+                place-items: center;
+                background: var(--page);
+                color: var(--text);
+                font: 17px/1.5 system-ui, sans-serif;
+            }
+            main {
+                width: 100%;
+                max-width: 400px;
+                padding: 28px 24px;
+                border-radius: 16px;
+                background: var(--card);
+            }
+            h1 {
+                margin: 0 0 8px;
+                font-size: 28px;
+                line-height: 1.2;
+                overflow-wrap: anywhere;
+            }
+            .message {
+                margin: 0;
+                white-space: pre-line;
+                overflow-wrap: anywhere;
+            }
+            form {
+                margin-top: 24px;
+            }
+            label {
+                font-weight: 600;
+            }
+            input,
+            button {
+                display: block;
+                width: 100%;
+                padding: 12px;
+                border-radius: 8px;
+                font: inherit;
+            }
+            input {
+                margin: 6px 0 14px;
+                border: 1px solid var(--line);
+                background: transparent;
+                color: inherit;
+            }
+            button {
+                border: 0;
+                background: #0a6c90;
+                color: #fff;
+                font-weight: 600;
+            }
+            .problem {
+                margin: 4px 0 0;
+                color: #dc3c3d;
+                font-weight: 600;
+            }
+            footer {
+                margin-top: 24px;
+                color: var(--quiet);
+                font-size: 14px;
+            }
+        </style>
+    </head>
+    <body>
+        <main>
+            <h1>{{NAME}}</h1>
+            {{BODY}}
+            <footer>
+                Your host can't read what you send to encrypted sites, but can see which sites you
+                use.
+            </footer>
+        </main>
+    </body>
+</html>

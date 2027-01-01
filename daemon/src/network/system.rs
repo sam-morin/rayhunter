@@ -1,7 +1,8 @@
 //! Everything that changes or asks the device's own network
 
 use std::fs::File;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -9,7 +10,10 @@ use log::{info, warn};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use super::firewall::{HOTSPOT, JUMPS_V4, JUMPS_V6, Plan, TUNNEL};
+use super::devices::Device;
+use super::firewall::{DNS_PORT, HOTSPOT, JUMPS_V4, JUMPS_V6, Plan, TUNNEL};
+use super::guest::{GUEST, GUEST_IP, Settings, dhcp_config};
+use super::hotspot::{self, Credentials};
 use super::tunnel::Route;
 use super::{PRIORITY, TABLE};
 
@@ -17,6 +21,17 @@ const LEASES_PATH: &str = "/data/dnsmasq.leases";
 const FORWARDING_PATH: &str = "/proc/sys/net/ipv4/ip_forward";
 /// Moves packets of known connections past all rules, and past the tunnel
 const FAST_PATH: &str = "shortcut_fe_cm";
+/// Where devices of the user and of guests are
+const INSIDE: [&str; 2] = [HOTSPOT, GUEST];
+const WIFI: &str = "wlan0";
+const WIFI_SETTINGS: &str = "/usrdata/data/usr/wlan/wlan_conf_6174.xml";
+const WIFI_CONFIG: &str = "/tmp/hostapd_wlan0.conf";
+const WIFI_PID: &str = "/tmp/hostapd_wlan0.pid";
+const GUEST_CONFIG: &str = "/tmp/rhguest-hostapd.conf";
+const GUEST_PID: &str = "/tmp/rhguest-hostapd.pid";
+const GUEST_DHCP_CONFIG: &str = "/tmp/rhguest-dnsmasq.conf";
+const GUEST_DHCP_PID: &str = "/tmp/rhguest-dnsmasq.pid";
+const GUEST_LEASES: &str = "/tmp/rhguest.leases";
 const PATIENCE: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
@@ -174,17 +189,25 @@ impl System {
 
     async fn is_way_out_closed(&self) -> bool {
         let rules = self.run("ip", "rule show").await.unwrap_or_default();
-        let (from, to) = (format!("iif {HOTSPOT} "), format!("lookup {TABLE}"));
-        rules.lines().any(|l| l.contains(&from) && l.contains(&to))
+        let to = format!("lookup {TABLE}");
+        INSIDE.iter().all(|from| {
+            let from = format!("iif {from} ");
+            rules.lines().any(|l| l.contains(&from) && l.contains(&to))
+        })
     }
 
-    /// From now on, packets from the hotspot only get out through the tunnel.
+    /// From now on, packets from the hotspot and from guests only get out
+    /// through the tunnel.
     pub async fn close_way_out(&self) -> Result<(), String> {
         let refuse = format!("route replace unreachable default metric 9000 table {TABLE}");
         self.run("ip", &refuse).await?;
         if !self.is_way_out_closed().await {
-            let rule = format!("rule add iif {HOTSPOT} table {TABLE} priority {PRIORITY}");
-            self.run("ip", &rule).await?;
+            for from in INSIDE {
+                let rule = format!("iif {from} table {TABLE} priority {PRIORITY}");
+                // it may be there already
+                let _ = self.run("ip", &format!("rule del {rule}")).await;
+                self.run("ip", &format!("rule add {rule}")).await?;
+            }
         }
         Ok(())
     }
@@ -195,8 +218,10 @@ impl System {
     }
 
     pub async fn reopen_way_out(&self) {
-        let rule = format!("rule del iif {HOTSPOT} table {TABLE}");
-        while self.run("ip", &rule).await.is_ok() {}
+        for from in INSIDE {
+            let rule = format!("rule del iif {from} table {TABLE} priority {PRIORITY}");
+            while self.run("ip", &rule).await.is_ok() {}
+        }
         let _ = self.run("ip", &format!("route flush table {TABLE}")).await;
     }
 
@@ -271,6 +296,16 @@ impl System {
         self.set_forwarding("0").await;
     }
 
+    /// This chip lists itself among the Wi-Fi stations.
+    pub async fn without_itself(&self, mut devices: Vec<Device>) -> Vec<Device> {
+        for interface in [WIFI, GUEST] {
+            let path = format!("/sys/class/net/{interface}/address");
+            let own = self.read(&path).await;
+            devices.retain(|device| device.mac != own.trim());
+        }
+        devices
+    }
+
     /// The leases, neighbors and Wi-Fi stations
     pub async fn read_devices(&self) -> (String, String, String) {
         let neighbors = format!("neigh show dev {HOTSPOT}");
@@ -280,6 +315,167 @@ impl System {
             self.run("iw", "dev wlan0 station dump")
                 .await
                 .unwrap_or_default(),
+        )
+    }
+
+    /// Only root can read it, and it's never half written.
+    async fn write(&self, path: &str, text: &str) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(fake) = &self.fake {
+            return fake.write(path, text);
+        }
+        super::save_bytes(Path::new(path), text.as_bytes())
+            .map_err(|e| format!("couldn't write {path}: {e}"))
+    }
+
+    pub async fn hotspot_credentials(&self) -> Option<Credentials> {
+        hotspot::read_xml(&self.read(WIFI_SETTINGS).await)
+    }
+
+    /// Changes what the device's own software reads when it starts.
+    pub async fn save_hotspot(&self, new: &Credentials) -> Result<(), String> {
+        let xml = self.read(WIFI_SETTINGS).await;
+        let xml = hotspot::change_xml(&xml, new).ok_or("the Wi-Fi settings look different")?;
+        self.write(WIFI_SETTINGS, &xml).await
+    }
+
+    /// Whether the hotspot's Wi-Fi was started with other settings
+    pub async fn is_hotspot_outdated(&self) -> bool {
+        let now = hotspot::read_config(&self.read(WIFI_CONFIG).await);
+        let wanted = self.hotspot_credentials().await;
+        now.is_some() && wanted.is_some() && now != wanted
+    }
+
+    /// Ends a program, if the file with its process ID is right.
+    async fn stop(&self, pid_path: &str) {
+        let pid = self.read(pid_path).await.trim().to_string();
+        let Ok(number) = pid.parse::<u32>() else {
+            return;
+        };
+        let command = format!("/proc/{number}/cmdline");
+        // another program may have got the number since
+        if !self.read(&command).await.contains(pid_path) {
+            return;
+        }
+        let _ = self.run("kill", &pid).await;
+        for _ in 0..30 {
+            if !self.read(&command).await.contains(pid_path) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = self.run("kill", &format!("-9 {pid}")).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    /// Starts the hotspot's Wi-Fi with the saved settings, like the device's
+    /// own software does.
+    pub async fn restart_hotspot(&self) -> Result<(), String> {
+        let wanted = self.hotspot_credentials().await;
+        let wanted = wanted.ok_or("couldn't read the Wi-Fi settings")?;
+        let config = self.read(WIFI_CONFIG).await;
+        let config =
+            hotspot::change_config(&config, &wanted).ok_or("the Wi-Fi config looks different")?;
+        self.write(WIFI_CONFIG, &config).await?;
+        self.stop(WIFI_PID).await;
+        let args = format!("-B {WIFI_CONFIG} -P {WIFI_PID}");
+        self.run("hostapd", &args).await.map(|_| ())
+    }
+
+    /// The channel of a Wi-Fi network of ours, if it's up
+    async fn channel(&self, args: &str) -> Option<u8> {
+        let status = self.run("hostapd_cli", args).await.ok()?;
+        let value = |key| status.lines().find_map(|line| line.strip_prefix(key));
+        if value("state=")? != "ENABLED" {
+            return None;
+        }
+        let channel = value("channel=")?.parse().ok()?;
+        (1..=11).contains(&channel).then_some(channel)
+    }
+
+    pub async fn hotspot_channel(&self) -> Option<u8> {
+        self.channel(&format!("-p /tmp -i {WIFI} status")).await
+    }
+
+    pub async fn guest_channel(&self) -> Option<u8> {
+        let dhcp = self.read(GUEST_DHCP_PID).await;
+        let dhcp = format!("/proc/{}/cmdline", dhcp.trim());
+        if !self.read(&dhcp).await.contains(GUEST_DHCP_CONFIG) {
+            return None;
+        }
+        self.channel(&format!("-p /tmp/rhguest -i {GUEST} status"))
+            .await
+    }
+
+    async fn is_home_wifi_on(&self) -> bool {
+        let args = format!("dev {} link", wifi_station::STA_IFACE);
+        let link = self.run("iw", &args).await;
+        link.is_ok_and(|link| link.contains("Connected to"))
+    }
+
+    /// The firewall must be ready for it. The chip only allows two channels,
+    /// so it has to be that of the hotspot.
+    pub async fn start_guest(&self, settings: &Settings, channel: u8) -> Result<(), String> {
+        let phy = format!("/sys/class/net/{WIFI}/phy80211/name");
+        let phy = self.read(&phy).await.trim().to_string();
+        let phy = if phy.is_empty() { "phy0" } else { &phy };
+        let add = format!("phy {phy} interface add {GUEST} type __ap");
+        self.run("iw", &add).await?;
+        // It must keep the MAC address that the driver gave it. The driver goes on
+        // using that one on the air, so with another one nobody can join.
+        self.run("ip", &format!("addr add {GUEST_IP}/24 dev {GUEST}"))
+            .await?;
+        self.write(GUEST_CONFIG, &settings.config(channel)).await?;
+        let args = format!("-B -P {GUEST_PID} {GUEST_CONFIG}");
+        if let Err(e) = self.run("hostapd", &args).await {
+            // the device only tells that it failed
+            return Err(if self.is_home_wifi_on().await {
+                "The Wi-Fi chip only allows two connections at once, and the Wi-Fi network that \
+                 the device joined is one of them."
+                    .to_string()
+            } else {
+                e
+            });
+        }
+        self.write(GUEST_DHCP_CONFIG, &dhcp_config()).await?;
+        let args = format!(
+            "--conf-file={GUEST_DHCP_CONFIG} --dhcp-leasefile={GUEST_LEASES} \
+             --pid-file={GUEST_DHCP_PID}"
+        );
+        self.run("dnsmasq", &args).await.map(|_| ())
+    }
+
+    pub async fn stop_guest(&self) {
+        self.stop(GUEST_PID).await;
+        self.stop(GUEST_DHCP_PID).await;
+        // most often it isn't there
+        let _ = self.run("iw", &format!("dev {GUEST} del")).await;
+        for path in [GUEST_CONFIG, GUEST_PID, GUEST_DHCP_CONFIG, GUEST_DHCP_PID] {
+            #[cfg(test)]
+            if self.fake.is_some() {
+                continue;
+            }
+            let _ = tokio::fs::remove_file(path).await;
+        }
+    }
+
+    /// Where to answer guests' DNS queries
+    pub fn guest_dns_address(&self) -> SocketAddr {
+        #[cfg(test)]
+        if self.fake.is_some() {
+            return SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        }
+        SocketAddr::from((GUEST_IP, DNS_PORT))
+    }
+
+    /// Like `read_devices`, for guests
+    pub async fn read_guests(&self) -> (String, String, String) {
+        let neighbors = format!("neigh show dev {GUEST}");
+        let stations = format!("dev {GUEST} station dump");
+        (
+            self.read(GUEST_LEASES).await,
+            self.run("ip", &neighbors).await.unwrap_or_default(),
+            self.run("iw", &stations).await.unwrap_or_default(),
         )
     }
 }

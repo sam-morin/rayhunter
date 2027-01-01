@@ -1,13 +1,14 @@
-//! The VPN and the firewall for devices on the hotspot
+//! The VPN and the firewall for devices on the hotspot, and a Wi-Fi for guests
 //!
-//! Nothing on the device changes until the VPN is turned on or something is
-//! blocked.
+//! Nothing on the device changes until one of them is used.
 
 pub mod api;
 mod datagram;
 pub mod devices;
 pub mod dns;
 pub mod firewall;
+pub mod guest;
+pub mod hotspot;
 pub mod system;
 pub mod tunnel;
 pub mod wireguard;
@@ -19,18 +20,29 @@ use std::time::{Duration, Instant};
 
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use wifi_station::{WifiState, WifiStatus};
 
 use dns::{Policy, SharedPolicy, Upstream};
 use firewall::{DNS_PORT, Firewall, Plan, TUNNEL};
+use guest::{GuestChange, GuestInfo, GuestWifiInfo, Guests, Standing};
+use hotspot::{Credentials, HotspotChange, HotspotInfo};
 use system::System;
 use tunnel::{Hop, Route, Tunnel, TunnelStatus};
 use wireguard::{Identity, Server};
 
 /// A firewall change is undone after this, unless the user keeps it
 const UNDO_AFTER: Duration = Duration::from_secs(60);
+/// The same for the hotspot's name, as every device has to join again
+const UNDO_HOTSPOT_AFTER: Duration = Duration::from_secs(5 * 60);
+/// Until the guest Wi-Fi tries again to start
+const RETRY_GUEST_AFTER: Duration = Duration::from_secs(30);
+/// How long guests wait for the device to join a Wi-Fi network first. If it
+/// joins after them, no data gets through for a while.
+const JOIN_WITHIN: Duration = Duration::from_secs(60);
+const SETTLE_FOR: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_secs(1);
 /// The device's own software may replace rules, such as when it connects
 const CHECK_EVERY: Duration = Duration::from_secs(5);
@@ -264,6 +276,8 @@ pub struct VpnInfo {
 #[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
 pub struct NetworkInfo {
     pub vpn: VpnInfo,
+    pub hotspot: HotspotInfo,
+    pub guest: GuestWifiInfo,
     pub devices: Vec<devices::Device>,
     pub firewall: Firewall,
     /// How long until the last change undoes itself, unless it's kept
@@ -313,6 +327,18 @@ struct Inner {
     /// Whether we turned on forwarding, or the fast path off
     set_forwarding: bool,
     removed_fast_path: bool,
+    guests: Guests,
+    /// The guest Wi-Fi doesn't start before this
+    guests_wait_until: Option<Instant>,
+    /// Tells the welcome page whether guests can see it
+    guests_up: watch::Sender<bool>,
+    hotspot_name: String,
+    /// The old name and password, and when they were replaced
+    old_hotspot: Option<(Credentials, Instant)>,
+    /// Whether its Wi-Fi must start again with other settings
+    restart_hotspot: bool,
+    /// Whether we changed it, which the device's own software doesn't know
+    watch_hotspot: bool,
 }
 
 /// From the buttons of the device
@@ -321,15 +347,20 @@ pub enum Request {
     Toggle,
     ToggleDouble,
     Location(String),
+    ToggleGuests,
+    NewGuestCode,
 }
 
 pub struct NetworkControl {
     inner: Mutex<Inner>,
     /// The latest state, for the device's screen
-    screen: SyncMutex<VpnInfo>,
+    screen: SyncMutex<(VpnInfo, GuestInfo)>,
     requests: mpsc::UnboundedSender<Request>,
     vpn_path: PathBuf,
     firewall_path: PathBuf,
+    guest_path: PathBuf,
+    /// Exists while a change of the hotspot can be undone
+    old_hotspot_path: PathBuf,
 }
 
 fn load<T: DeserializeOwned>(path: &Path) -> Option<T> {
@@ -346,23 +377,25 @@ fn load<T: DeserializeOwned>(path: &Path) -> Option<T> {
 
 /// Only root can read it, and it's never half written.
 fn save(path: &Path, value: &impl Serialize) -> Result<(), String> {
+    let json = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    save_bytes(path, &json).map_err(|e| format!("couldn't save it: {e}"))
+}
+
+fn save_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
-    let write = || -> std::io::Result<()> {
-        let temporary = path.with_extension("tmp");
-        let _ = std::fs::remove_file(&temporary);
-        let mut options = std::fs::File::options();
-        let mut file = options
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(&serde_json::to_vec(value)?)?;
-        file.sync_all()?;
-        std::fs::rename(temporary, path)
-    };
-    write().map_err(|e| format!("couldn't save it: {e}"))
+    let temporary = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&temporary);
+    let mut options = std::fs::File::options();
+    let mut file = options
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    std::fs::rename(temporary, path)
 }
 
 impl Inner {
@@ -386,6 +419,7 @@ impl Inner {
             error!("couldn't set up the network: {e}");
         }
         self.problem = result.err();
+        self.apply_guests().await;
     }
 
     async fn try_apply(&mut self) -> Result<(), String> {
@@ -393,7 +427,8 @@ impl Inner {
         if !is_on {
             self.tunnel = None;
         }
-        if !is_on && self.firewall.is_empty() {
+        let has_guests = self.guests.settings.is_on;
+        if !is_on && self.firewall.is_empty() && !has_guests {
             return self.clean_up().await;
         }
         let has_kill_switch = self.vpn.as_ref().is_some_and(|vpn| vpn.kill_switch);
@@ -436,9 +471,10 @@ impl Inner {
             uses_vpn,
             answers_dns: uses_vpn || !self.firewall.sites.is_empty(),
             knows_direction: self.system.knows_direction().await,
+            guests: has_guests.then(|| self.guests.online()),
         };
-        if uses_vpn
-            && status.connected_since.is_some()
+        let is_through = uses_vpn && status.connected_since.is_some();
+        if (is_through || (has_guests && !uses_vpn))
             && (self.is_check_due() || !self.set_forwarding)
         {
             self.set_forwarding |= self.system.start_forwarding().await;
@@ -507,6 +543,119 @@ impl Inner {
         self.is_clean = false;
         self.checked_at = Some(Instant::now());
         Ok(())
+    }
+
+    /// Starts or stops the guest Wi-Fi. Problems with it change nothing else.
+    async fn apply_guests(&mut self) {
+        let is_ready = self
+            .applied
+            .as_ref()
+            .is_some_and(|a| a.plan.guests.is_some());
+        let age = self.guests.checked_at.map(|at| at.elapsed());
+        if !self.guests.settings.is_on || !is_ready {
+            self.stop_guests().await;
+            return;
+        }
+        if self.guests_wait_until.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        let wait = match self.guests.error {
+            Some(_) => RETRY_GUEST_AFTER,
+            None => CHECK_EVERY,
+        };
+        if age.is_some_and(|age| age < wait) {
+            return;
+        }
+        let wanted = self.system.hotspot_channel().await;
+        if let Some(channel) = self.guests.channel {
+            // it has to follow the hotspot
+            let is_fine = wanted.is_none_or(|wanted| wanted == channel)
+                && self.system.guest_channel().await == Some(channel);
+            if is_fine {
+                self.guests.checked_at = Some(Instant::now());
+                return;
+            }
+            info!("starting the guest Wi-Fi again");
+        }
+        self.guests.is_clean = false;
+        self.stop_guests().await;
+        // while the hotspot starts, there's no channel
+        if let Some(channel) = wanted {
+            match self.start_guests(channel).await {
+                Ok(()) => {
+                    info!("the guest Wi-Fi is on, on channel {channel}");
+                    self.guests.channel = Some(channel);
+                    self.guests.error = None;
+                    self.guests_up.send_replace(true);
+                }
+                Err(e) => {
+                    if self.guests.error.as_ref() != Some(&e) {
+                        warn!("couldn't start the guest Wi-Fi: {e}");
+                    }
+                    self.stop_guests().await;
+                    self.guests.error = Some(e);
+                }
+            }
+        }
+        self.guests.checked_at = Some(Instant::now());
+    }
+
+    async fn start_guests(&mut self, channel: u8) -> Result<(), String> {
+        self.guests.is_clean = false;
+        let settings = self.guests.settings.clone();
+        self.system.start_guest(&settings, channel).await?;
+        let stop = CancellationToken::new();
+        let address = self.system.guest_dns_address();
+        dns::serve(address, self.policy.clone(), stop.clone())
+            .await
+            .map_err(|e| format!("couldn't answer guests' DNS: {e}"))?;
+        self.guests.dns = Some(stop);
+        Ok(())
+    }
+
+    async fn stop_guests(&mut self) {
+        if self.guests.channel.take().is_some() {
+            self.guests_up.send_replace(false);
+        }
+        if let Some(stop) = self.guests.dns.take() {
+            stop.cancel();
+        }
+        self.guests.devices.clear();
+        if !self.guests.is_clean {
+            self.system.stop_guest().await;
+            self.guests.is_clean = true;
+        }
+    }
+
+    /// Changes the hotspot only now, as the answer to the web page would
+    /// otherwise get lost.
+    async fn apply_hotspot(&mut self) {
+        if self.watch_hotspot && self.is_check_due() && self.system.is_hotspot_outdated().await {
+            info!("the device went back to the old name of the hotspot");
+            self.restart_hotspot = true;
+        }
+        if !std::mem::take(&mut self.restart_hotspot) {
+            return;
+        }
+        info!("starting the hotspot with its new settings");
+        if let Err(e) = self.system.restart_hotspot().await {
+            error!("couldn't start the hotspot: {e}");
+            self.restart_hotspot = true;
+        }
+        // its channel may have changed
+        self.guests.checked_at = None;
+    }
+
+    async fn read_hotspot_name(&mut self) {
+        if let Some(now) = self.system.hotspot_credentials().await {
+            self.hotspot_name = now.name;
+        }
+    }
+
+    async fn read_guests(&mut self) {
+        let (leases, neighbors, stations) = self.system.read_guests().await;
+        let devices = devices::list(&leases, &neighbors, &stations, std::iter::empty());
+        self.guests.devices = self.system.without_itself(devices).await;
     }
 
     fn is_check_due(&self) -> bool {
@@ -640,6 +789,11 @@ impl NetworkControl {
                 Firewall::default()
             }
         };
+        let guest_path = folder.join("guest.json");
+        let guests = load::<guest::Settings>(&guest_path).unwrap_or_default();
+        let old_hotspot_path = folder.join("old-hotspot.json");
+        // whoever restarts the device still has to join
+        let old_hotspot = load::<Credentials>(&old_hotspot_path).map(|old| (old, Instant::now()));
         let control = NetworkControl {
             inner: Mutex::new(Inner {
                 system,
@@ -657,13 +811,42 @@ impl NetworkControl {
                 locations: None,
                 set_forwarding: false,
                 removed_fast_path: false,
+                guests: Guests::new(guests),
+                guests_wait_until: None,
+                guests_up: watch::Sender::new(false),
+                hotspot_name: String::new(),
+                old_hotspot,
+                restart_hotspot: false,
+                watch_hotspot: false,
             }),
             screen: Default::default(),
             requests,
             vpn_path,
             firewall_path,
+            guest_path,
+            old_hotspot_path,
         };
         (Arc::new(control), receiver)
+    }
+
+    /// Must be called before the first tick, if the device is to join a Wi-Fi
+    /// network.
+    pub async fn join_wifi_first(&self) {
+        self.inner.lock().await.guests_wait_until = Some(Instant::now() + JOIN_WITHIN);
+    }
+
+    /// Returns whether guests don't have to wait any longer for that.
+    async fn wifi_changed(&self, state: &WifiState) -> bool {
+        let wait = match state {
+            WifiState::Connected => SETTLE_FOR,
+            WifiState::Failed => Duration::ZERO,
+            // it also says that it's disabled before it starts
+            _ => return false,
+        };
+        let mut inner = self.inner.lock().await;
+        let until = Instant::now() + wait;
+        inner.guests_wait_until = inner.guests_wait_until.map(|at| at.min(until));
+        true
     }
 
     pub async fn tick(&self) {
@@ -672,15 +855,27 @@ impl NetworkControl {
             info!("undoing the last firewall change, as nobody kept it");
             inner.firewall = old;
         }
+        let is_over = |(_, at): &(_, Instant)| at.elapsed() >= UNDO_HOTSPOT_AFTER;
+        if inner.old_hotspot.as_ref().is_some_and(is_over) {
+            info!("undoing the change of the hotspot, as nobody kept it");
+            if let Err(e) = self.restore_hotspot(&mut inner).await {
+                warn!("couldn't undo the change of the hotspot: {e}");
+            }
+        }
+        inner.apply_hotspot().await;
         inner.apply().await;
+        if inner.guests.channel.is_some() {
+            inner.read_guests().await;
+        }
         self.update_screen(&inner);
     }
 
     fn update_screen(&self, inner: &Inner) {
-        *self.screen.lock().unwrap_or_else(|e| e.into_inner()) = inner.vpn_info();
+        *self.screen.lock().unwrap_or_else(|e| e.into_inner()) =
+            (inner.vpn_info(), inner.guests.screen());
     }
 
-    pub fn screen(&self) -> VpnInfo {
+    pub fn screen(&self) -> (VpnInfo, GuestInfo) {
         self.screen
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -693,13 +888,30 @@ impl NetworkControl {
     }
 
     async fn handle(&self, request: Request) {
+        let guest_change = match request {
+            Request::ToggleGuests => GuestChange {
+                is_on: Some(!self.screen().1.is_on),
+                ..Default::default()
+            },
+            Request::NewGuestCode => GuestChange {
+                code: Some(Some(guest::random_code())),
+                ..Default::default()
+            },
+            request => return self.handle_vpn(request).await,
+        };
+        if let Err(e) = self.change_guests(guest_change).await {
+            warn!("couldn't change the guest Wi-Fi: {e}");
+        }
+    }
+
+    async fn handle_vpn(&self, request: Request) {
         let change = match request {
             Request::Toggle => VpnChange {
-                is_on: Some(!self.screen().is_on),
+                is_on: Some(!self.screen().0.is_on),
                 ..Default::default()
             },
             Request::ToggleDouble => VpnChange {
-                is_double: Some(!self.screen().is_double),
+                is_double: Some(!self.screen().0.is_double),
                 ..Default::default()
             },
             Request::Location(host) => VpnChange {
@@ -707,6 +919,7 @@ impl NetworkControl {
                 location: Some(host),
                 ..Default::default()
             },
+            Request::ToggleGuests | Request::NewGuestCode => return,
         };
         if let Err(e) = self.change_vpn(change).await {
             warn!("couldn't change the VPN: {e}");
@@ -724,11 +937,25 @@ impl NetworkControl {
             let (leases, neighbors, stations) = inner.system.read_devices().await;
             let others = inner.firewall.access.keys();
             let devices = devices::list(&leases, &neighbors, &stations, others);
+            let devices = inner.system.without_itself(devices).await;
             inner.devices = Some((Instant::now(), devices));
+            inner.read_hotspot_name().await;
+            if inner.guests.channel.is_some() {
+                inner.read_guests().await;
+            }
         }
+        let hotspot_left = |at: &Instant| UNDO_HOTSPOT_AFTER.saturating_sub(at.elapsed());
         let left = |at: &Instant| UNDO_AFTER.saturating_sub(at.elapsed());
         NetworkInfo {
             vpn: inner.vpn_info(),
+            hotspot: HotspotInfo {
+                name: inner.hotspot_name.clone(),
+                undo_secs: inner
+                    .old_hotspot
+                    .as_ref()
+                    .map(|(_, at)| hotspot_left(at).as_secs() + 1),
+            },
+            guest: inner.guests.info(),
             devices: inner
                 .devices
                 .clone()
@@ -877,6 +1104,139 @@ impl NetworkControl {
         Ok(self.finish(&mut inner).await)
     }
 
+    pub async fn change_hotspot(&self, change: HotspotChange) -> Result<NetworkInfo, String> {
+        hotspot::check_name(&change.name)?;
+        if let Some(password) = &change.password {
+            hotspot::check_password(password)?;
+        }
+        let mut inner = self.inner.lock().await;
+        let old = inner.system.hotspot_credentials().await;
+        let old = old.ok_or("this device's Wi-Fi settings can't be read")?;
+        let new = Credentials {
+            name: change.name,
+            password: change.password.unwrap_or_else(|| old.password.clone()),
+        };
+        if new == old {
+            return Err("that's the same as before".to_string());
+        }
+        if hotspot::check_password(&old.password).is_err() {
+            return Err("this only works while the hotspot has a password".to_string());
+        }
+        // several changes in a row are undone together
+        let oldest = inner.old_hotspot.take().map_or(old, |(oldest, _)| oldest);
+        // in case the device restarts before anybody keeps it
+        save(&self.old_hotspot_path, &oldest)?;
+        inner.old_hotspot = Some((oldest, Instant::now()));
+        if let Err(e) = inner.system.save_hotspot(&new).await {
+            inner.old_hotspot = None;
+            let _ = std::fs::remove_file(&self.old_hotspot_path);
+            return Err(e);
+        }
+        info!("the hotspot gets a new name or password");
+        inner.restart_hotspot = true;
+        inner.watch_hotspot = true;
+        inner.devices = None;
+        Ok(self.describe(&mut inner).await)
+    }
+
+    pub async fn keep_hotspot(&self) -> Result<NetworkInfo, String> {
+        let mut inner = self.inner.lock().await;
+        if inner.old_hotspot.take().is_some() {
+            std::fs::remove_file(&self.old_hotspot_path)
+                .map_err(|e| format!("couldn't keep it: {e}"))?;
+        }
+        Ok(self.describe(&mut inner).await)
+    }
+
+    pub async fn undo_hotspot(&self) -> Result<NetworkInfo, String> {
+        let mut inner = self.inner.lock().await;
+        self.restore_hotspot(&mut inner).await?;
+        inner.devices = None;
+        Ok(self.describe(&mut inner).await)
+    }
+
+    async fn restore_hotspot(&self, inner: &mut Inner) -> Result<(), String> {
+        let Some((old, _)) = inner.old_hotspot.clone() else {
+            return Ok(());
+        };
+        inner.system.save_hotspot(&old).await?;
+        inner.old_hotspot = None;
+        let _ = std::fs::remove_file(&self.old_hotspot_path);
+        inner.restart_hotspot = true;
+        inner.watch_hotspot = true;
+        Ok(())
+    }
+
+    pub async fn change_guests(&self, change: GuestChange) -> Result<NetworkInfo, String> {
+        let mut inner = self.inner.lock().await;
+        let old = inner.guests.settings.clone();
+        let new = change.apply_to(&old);
+        new.check()?;
+        save(&self.guest_path, &new)?;
+        if old.is_on != new.is_on {
+            info!(
+                "the guest Wi-Fi is to be {}",
+                if new.is_on { "on" } else { "off" }
+            );
+        }
+        if !new.is_on {
+            inner.guests.forget_all();
+        }
+        if (&old.name, &old.password) != (&new.name, &new.password) {
+            inner.stop_guests().await;
+        }
+        inner.guests.settings = new;
+        inner.guests.error = None;
+        if inner.guests.channel.is_none() {
+            inner.guests.checked_at = None;
+        }
+        Ok(self.finish(&mut inner).await)
+    }
+
+    /// Sends a guest back to the welcome page.
+    pub async fn remove_guest(&self, mac: &str) -> Result<NetworkInfo, String> {
+        let mut inner = self.inner.lock().await;
+        if !inner.guests.forget(&mac.to_ascii_lowercase()) {
+            return Err("there's no such guest".to_string());
+        }
+        Ok(self.finish(&mut inner).await)
+    }
+
+    /// What guests see first, or once they're online
+    async fn preview_welcome(&self, is_online: bool) -> String {
+        let settings = self.inner.lock().await.guests.settings.clone();
+        let standing = if is_online {
+            let limit = settings.limit_mins;
+            Standing::Online(limit.map(|mins| Duration::from_secs(mins as u64 * 60)))
+        } else {
+            Standing::New { wrong_code: false }
+        };
+        guest::page(&settings, standing)
+    }
+
+    /// Who has an address on the guest Wi-Fi
+    async fn guest_mac(&self, ip: Ipv4Addr) -> Option<String> {
+        let mut inner = self.inner.lock().await;
+        inner.read_guests().await;
+        let ip = Some(ip.to_string());
+        let mut devices = inner.guests.devices.iter();
+        devices
+            .find(|device| device.is_online && device.ip == ip)
+            .map(|device| device.mac.clone())
+    }
+
+    async fn guest_standing(&self, mac: &str) -> (guest::Settings, Standing) {
+        let guests = &self.inner.lock().await.guests;
+        (guests.settings.clone(), guests.standing(mac))
+    }
+
+    async fn welcome_guest(&self, mac: &str) -> Standing {
+        let mut inner = self.inner.lock().await;
+        inner.guests.welcome(mac);
+        inner.apply().await;
+        inner.guests.standing(mac)
+    }
+
     async fn finish(&self, inner: &mut Inner) -> NetworkInfo {
         inner.devices = None;
         inner.apply().await;
@@ -918,6 +1278,7 @@ impl NetworkControl {
         if let Some((old, _)) = inner.pending.take() {
             inner.firewall = old;
         }
+        inner.stop_guests().await;
         let stays_closed = inner
             .vpn
             .as_ref()
@@ -938,14 +1299,27 @@ pub fn run_network_worker(
     task_tracker: &TaskTracker,
     control: Arc<NetworkControl>,
     mut requests: mpsc::UnboundedReceiver<Request>,
+    wifi: Arc<RwLock<WifiStatus>>,
     shutdown_token: CancellationToken,
 ) {
+    let (guests, token) = (control.clone(), shutdown_token.clone());
     task_tracker.spawn(async move {
+        let is_up = guests.inner.lock().await.guests_up.subscribe();
+        guest::run_portal(guests, is_up, token).await;
+    });
+    task_tracker.spawn(async move {
+        let mut has_joined = false;
         loop {
             tokio::select! {
                 _ = shutdown_token.cancelled() => break,
                 Some(request) = requests.recv() => control.handle(request).await,
-                _ = tokio::time::sleep(TICK) => control.tick().await,
+                _ = tokio::time::sleep(TICK) => {
+                    if !has_joined {
+                        let state = wifi.read().await.state;
+                        has_joined = control.wifi_changed(&state).await;
+                    }
+                    control.tick().await;
+                }
             }
         }
         control.shut_down().await;

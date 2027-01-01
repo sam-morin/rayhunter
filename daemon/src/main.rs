@@ -129,6 +129,24 @@ fn get_router() -> AppRouter {
             "/api/network/firewall/undo",
             post(network::api::undo_firewall),
         )
+        .route("/api/network/hotspot", post(network::api::set_hotspot))
+        .route(
+            "/api/network/hotspot/keep",
+            post(network::api::keep_hotspot),
+        )
+        .route(
+            "/api/network/hotspot/undo",
+            post(network::api::undo_hotspot),
+        )
+        .route("/api/network/guest", post(network::api::set_guest))
+        .route(
+            "/api/network/guest/welcome",
+            get(network::api::preview_welcome).post(network::api::preview_online),
+        )
+        .route(
+            "/api/network/guest/{mac}",
+            delete(network::api::remove_guest),
+        )
         .route("/api/modes", get(get_modes))
         .route("/api/mode", post(set_mode))
         .route("/api/forget-place/{name}", post(forget_place))
@@ -314,12 +332,16 @@ async fn run_with_config(
     if !config.debug_mode && matches!(config.device, Device::Orbic) {
         let folder = Path::new(&args.config_path).parent();
         let (control, requests) = NetworkControl::new(folder.unwrap_or(Path::new("/")));
+        if config.wifi_enabled {
+            control.join_wifi_first().await;
+        }
         // before anything else, so that the VPN's kill switch leaves no gap
         control.tick().await;
         run_network_worker(
             &task_tracker,
             control.clone(),
             requests,
+            wifi_status.clone(),
             shutdown_token.clone(),
         );
         network = Some(control);

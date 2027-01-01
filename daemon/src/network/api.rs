@@ -5,9 +5,12 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::response::Html;
 use serde::Deserialize;
 
 use super::firewall::Firewall;
+use super::guest::GuestChange;
+use super::hotspot::HotspotChange;
 use super::{Location, NetworkControl, NetworkInfo, VpnChange};
 use crate::server::ServerState;
 
@@ -160,4 +163,106 @@ pub async fn keep_firewall(State(state): State<Arc<ServerState>>) -> Answer<Netw
 ))]
 pub async fn undo_firewall(State(state): State<Arc<ServerState>>) -> Answer<NetworkInfo> {
     answer(control(&state)?.undo_firewall().await)
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    post,
+    path = "/api/network/hotspot",
+    tag = "Network",
+    request_body = HotspotChange,
+    responses(
+        (status = StatusCode::OK, description = "Success", body = NetworkInfo),
+        (status = StatusCode::BAD_REQUEST, description = "The name or password doesn't work")
+    ),
+    summary = "Change the hotspot",
+    description = "Change the name or password of the hotspot. Every device on it has to join again. It's undone after 5 minutes, unless it's kept."
+))]
+pub async fn set_hotspot(
+    State(state): State<Arc<ServerState>>,
+    Json(change): Json<HotspotChange>,
+) -> Answer<NetworkInfo> {
+    answer(control(&state)?.change_hotspot(change).await)
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    post,
+    path = "/api/network/hotspot/keep",
+    tag = "Network",
+    responses(
+        (status = StatusCode::OK, description = "Success", body = NetworkInfo)
+    ),
+    summary = "Keep the last change of the hotspot"
+))]
+pub async fn keep_hotspot(State(state): State<Arc<ServerState>>) -> Answer<NetworkInfo> {
+    answer(control(&state)?.keep_hotspot().await)
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    post,
+    path = "/api/network/hotspot/undo",
+    tag = "Network",
+    responses(
+        (status = StatusCode::OK, description = "Success", body = NetworkInfo)
+    ),
+    summary = "Undo the last change of the hotspot"
+))]
+pub async fn undo_hotspot(State(state): State<Arc<ServerState>>) -> Answer<NetworkInfo> {
+    answer(control(&state)?.undo_hotspot().await)
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    post,
+    path = "/api/network/guest",
+    tag = "Network",
+    request_body = GuestChange,
+    responses(
+        (status = StatusCode::OK, description = "Success", body = NetworkInfo),
+        (status = StatusCode::BAD_REQUEST, description = "One of the settings doesn't work")
+    ),
+    summary = "Change the guest Wi-Fi",
+    description = "Turn a second Wi-Fi for guests on or off, or change its settings. Everything is optional."
+))]
+pub async fn set_guest(
+    State(state): State<Arc<ServerState>>,
+    Json(change): Json<GuestChange>,
+) -> Answer<NetworkInfo> {
+    answer(control(&state)?.change_guests(change).await)
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    delete,
+    path = "/api/network/guest/{mac}",
+    tag = "Network",
+    params(("mac" = String, Path, description = "The MAC address")),
+    responses(
+        (status = StatusCode::OK, description = "Success", body = NetworkInfo),
+        (status = StatusCode::BAD_REQUEST, description = "No such guest")
+    ),
+    summary = "Send a guest back to the welcome page"
+))]
+pub async fn remove_guest(
+    State(state): State<Arc<ServerState>>,
+    Path(mac): Path<String>,
+) -> Answer<NetworkInfo> {
+    answer(control(&state)?.remove_guest(&mac).await)
+}
+
+#[cfg_attr(feature = "apidocs", utoipa::path(
+    get,
+    path = "/api/network/guest/welcome",
+    tag = "Network",
+    responses((status = StatusCode::OK, description = "Success", content_type = "text/html")),
+    summary = "See what guests see first"
+))]
+pub async fn preview_welcome(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Html<String>, (StatusCode, String)> {
+    Ok(Html(control(&state)?.preview_welcome(false).await))
+}
+
+/// What the button on that page leads to. It changes nothing.
+pub async fn preview_online(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Html<String>, (StatusCode, String)> {
+    Ok(Html(control(&state)?.preview_welcome(true).await))
 }

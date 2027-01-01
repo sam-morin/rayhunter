@@ -23,9 +23,9 @@ use crate::display::collection;
 use crate::display::generic_framebuffer::GenericFramebuffer;
 use crate::display::live::{Disk, SharedLiveData, Surroundings};
 use crate::display::pages::{
-    Page, SETTINGS_ROWS, SIZE, Warning, render, render_alert, render_marked, render_menu_hint,
-    render_mode_set, render_modes, render_new_tower, render_settings, render_stealth_hint,
-    render_unusual_tower, render_vpn_menu, vpn_choices,
+    GUEST_CHOICES, Page, SETTINGS_ROWS, SIZE, Warning, render, render_alert, render_guest_menu,
+    render_marked, render_menu_hint, render_mode_set, render_modes, render_new_tower,
+    render_settings, render_stealth_hint, render_unusual_tower, render_vpn_menu, vpn_choices,
 };
 use crate::display::settings::{ScreenSettings, SettingsStore, StayOn};
 use crate::stats::DiskStats;
@@ -78,6 +78,8 @@ enum View {
     ModeSet,
     /// The switch of the VPN and its locations, with the number of the chosen row
     Vpn(usize),
+    /// The menu of the guest Wi-Fi, with the number of the chosen row
+    Guest(usize),
     /// Tells how to end the stealth mode
     StealthHint,
     /// Tells how to use the device's own menu, which shows once it's used
@@ -118,6 +120,10 @@ struct Player {
     chosen_vpn: Option<usize>,
     /// The row to act on
     wants_vpn: Option<usize>,
+    /// Whether this device can have a guest Wi-Fi
+    has_guests: bool,
+    chosen_guest: Option<usize>,
+    wants_guest: Option<usize>,
     marked_until: Option<Instant>,
     stealth_hint_until: Option<Instant>,
     /// Whether to leave an empty, dark screen to the device's own software
@@ -157,6 +163,9 @@ impl Player {
             vpn_rows: 0,
             chosen_vpn: None,
             wants_vpn: None,
+            has_guests: false,
+            chosen_guest: None,
+            wants_guest: None,
             marked_until: None,
             stealth_hint_until: None,
             must_blank: false,
@@ -299,6 +308,7 @@ impl Player {
         self.chosen_setting = None;
         self.chosen_mode = None;
         self.chosen_vpn = None;
+        self.chosen_guest = None;
         self.aside_until = None;
         self.menu_down_at = None;
         self.power_down_at = None;
@@ -321,6 +331,8 @@ impl Player {
             *mode = (*mode + 1) % (self.modes.0 + 1);
         } else if let Some(row) = &mut self.chosen_vpn {
             *row = (*row + 1) % self.vpn_rows.max(1);
+        } else if let Some(row) = &mut self.chosen_guest {
+            *row = (*row + 1) % GUEST_CHOICES.len();
         } else if let Some(row) = &mut self.chosen_setting {
             *row = (*row + 1) % SETTINGS_ROWS;
         } else {
@@ -350,6 +362,11 @@ impl Player {
             self.next_page_at = now + CHOSEN_FOR;
             return;
         }
+        if let Some(row) = self.chosen_guest.take() {
+            self.wants_guest = Some(row);
+            self.next_page_at = now + CHOSEN_FOR;
+            return;
+        }
         let Some(row) = self.chosen_setting else {
             match self.page {
                 Page::Settings => self.chosen_setting = Some(0),
@@ -358,6 +375,7 @@ impl Player {
                     self.marked_until = Some(now + MARKED_FOR);
                 }
                 Page::Vpn if self.vpn_rows > 0 => self.chosen_vpn = Some(0),
+                Page::Guest if self.has_guests => self.chosen_guest = Some(0),
                 _ => self.chosen_mode = Some(self.modes.1),
             }
             return;
@@ -451,6 +469,7 @@ impl Player {
             }
             self.chosen_mode = None;
             self.chosen_vpn = None;
+            self.chosen_guest = None;
             // the device's own menu only opens on purpose
             if mode < self.modes.0 && mode != self.modes.1 {
                 self.set_mode(mode, now);
@@ -461,6 +480,13 @@ impl Player {
                 return View::Vpn(row);
             }
             self.chosen_vpn = None;
+            self.next_page_at = now + ROTATE_EVERY;
+        }
+        if let Some(row) = self.chosen_guest {
+            if now.duration_since(self.last_used) < VPN_MENU_FOR {
+                return View::Guest(row);
+            }
+            self.chosen_guest = None;
             self.next_page_at = now + ROTATE_EVERY;
         }
         if let Some(until) = self.mode_set_until {
@@ -680,7 +706,8 @@ pub fn run_pages(
             }
             around.wifi = wifi.read().await.clone();
             if let Some(network) = &network {
-                around.vpn = network.screen();
+                (around.vpn, around.guest) = network.screen();
+                player.has_guests = true;
                 player.vpn_rows = vpn_choices(&around.vpn).len();
             }
             let hour = rayhunter::clock::get_adjusted_now().hour();
@@ -719,6 +746,11 @@ pub fn run_pages(
                 if let Some(request) = request {
                     network.request(request);
                 }
+            }
+            if let Some(row) = player.wants_guest.take()
+                && let Some(network) = &network
+            {
+                network.request(GUEST_CHOICES[row].clone());
             }
             if let Some(index) = player.wants_mode.take() {
                 let places = &mut live.lock().places;
@@ -769,6 +801,7 @@ pub fn run_pages(
                     View::Modes(mode) => render_modes(&data, mode),
                     View::ModeSet => render_mode_set(&data),
                     View::Vpn(row) => render_vpn_menu(&data, row),
+                    View::Guest(row) => render_guest_menu(&data, row),
                     View::StealthHint => render_stealth_hint(),
                     View::MenuHint => render_menu_hint(),
                     View::Alert(event_type) => {
@@ -971,6 +1004,23 @@ mod tests {
         }
         assert_eq!(test.press(MENU, 800), View::Page(Page::Vpn));
         assert_eq!(test.player.wants_vpn, Some(1));
+    }
+
+    #[test]
+    fn test_guest_menu() {
+        let mut test = Test::new();
+        test.player.settings.auto_flip = false;
+        test.player.page = Page::Guest;
+        test.player.has_guests = true;
+        assert_eq!(test.press(MENU, 800), View::Guest(0));
+        assert_eq!(test.wait(10_000), View::Page(Page::Guest));
+        assert_eq!(test.player.wants_guest, None);
+        test.press(MENU, 800);
+        for row in [1, 0, 1] {
+            assert_eq!(test.press(MENU, 100), View::Guest(row));
+        }
+        assert_eq!(test.press(MENU, 800), View::Page(Page::Guest));
+        assert_eq!(test.player.wants_guest, Some(1));
     }
 
     #[test]

@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use crate::network::VpnInfo;
+use crate::network::guest::GuestInfo;
 use embedded_graphics::{
     mono_font::{
         MonoFont, MonoTextStyle,
@@ -30,8 +31,9 @@ use crate::display::settings::{ScreenSettings, Theme};
 
 mod extra;
 pub use extra::{
-    SETTINGS_ROWS, render_marked, render_mode_set, render_modes, render_new_tower, render_settings,
-    render_stealth_hint, render_unusual_tower, render_vpn_menu, vpn_choices,
+    GUEST_CHOICES, SETTINGS_ROWS, render_guest_menu, render_marked, render_mode_set, render_modes,
+    render_new_tower, render_settings, render_stealth_hint, render_unusual_tower, render_vpn_menu,
+    vpn_choices,
 };
 
 pub const SIZE: u32 = 128;
@@ -72,12 +74,13 @@ pub enum Page {
     Storage,
     Network,
     Vpn,
+    Guest,
     Qr,
     Settings,
 }
 
 impl Page {
-    pub const ALL: [Page; 16] = [
+    pub const ALL: [Page; 17] = [
         Page::Home,
         Page::Score,
         Page::Tower,
@@ -92,6 +95,7 @@ impl Page {
         Page::Storage,
         Page::Network,
         Page::Vpn,
+        Page::Guest,
         Page::Qr,
         Page::Settings,
     ];
@@ -105,9 +109,13 @@ impl Page {
     pub fn next_automatic(self) -> Page {
         let next = self.next();
         match next {
-            Page::Hunt | Page::Storage | Page::Network | Page::Vpn | Page::Qr | Page::Settings => {
-                next.next_automatic()
-            }
+            Page::Hunt
+            | Page::Storage
+            | Page::Network
+            | Page::Vpn
+            | Page::Guest
+            | Page::Qr
+            | Page::Settings => next.next_automatic(),
             _ => next,
         }
     }
@@ -178,6 +186,7 @@ pub struct ScreenData {
     pub latest_towers: Vec<SeenTower>,
     pub wifi: WifiStatus,
     pub vpn: VpnInfo,
+    pub guest: GuestInfo,
     /// Of the web page
     pub port: u16,
     pub settings: ScreenSettings,
@@ -470,14 +479,16 @@ impl Canvas {
         }
     }
 
-    const DOTS_WIDTH: i32 = Page::ALL.len() as i32 * 8 - 4;
+    /// All of them must fit next to each other
+    const DOT_STEP: i32 = 7;
+    const DOTS_WIDTH: i32 = Page::ALL.len() as i32 * Self::DOT_STEP - 3;
 
     /// Shows which page this is.
     fn dots(&mut self, page: Page) {
         for (i, p) in Page::ALL.into_iter().enumerate() {
             let color = if p == page { TEXT } else { GRID };
             let left = W / 2 - Self::DOTS_WIDTH / 2;
-            let at = Point::new(left + i as i32 * 8, W - 5);
+            let at = Point::new(left + i as i32 * Self::DOT_STEP, W - 5);
             let Ok(()) = Circle::new(at, 4)
                 .into_styled(PrimitiveStyle::with_fill(color))
                 .draw(self);
@@ -594,6 +605,11 @@ pub fn render(page: Page, data: &ScreenData, frame: u32) -> Canvas {
         Page::Storage => extra::storage(&mut canvas, data),
         Page::Network => extra::network(&mut canvas, data),
         Page::Vpn => extra::vpn(&mut canvas, data),
+        Page::Guest => {
+            extra::guest(&mut canvas, data);
+            canvas.dots(page);
+            return canvas;
+        }
         Page::Qr => {
             extra::qr(&mut canvas, data);
             canvas.dots(page);
@@ -840,6 +856,7 @@ pub fn save_preview(name: &str, canvas: &Canvas) {
 mod tests {
     use super::*;
     use crate::display::score::{Reason, Sign};
+    use crate::network::guest::GuestState;
     use crate::network::{Favorite, VpnState};
 
     fn warning(event_type: EventType, time: &str, message: &str) -> Warning {
@@ -920,6 +937,14 @@ mod tests {
                 down_bytes: 1_376_281_725,
                 up_bytes: 108_892_620,
                 error: None,
+            },
+            guest: GuestInfo {
+                is_on: true,
+                state: GuestState::On,
+                name: "Sam's guests".to_string(),
+                password: Some("sample-password".to_string()),
+                code: Some("4821".to_string()),
+                guests: 2,
             },
             port: 8080,
             settings: ScreenSettings::default(),
@@ -1043,6 +1068,7 @@ mod tests {
             latest_towers: vec![],
             wifi: WifiStatus::default(),
             vpn: VpnInfo::default(),
+            guest: GuestInfo::default(),
             storage: None,
             today: Today::default(),
             dropouts: vec![],
@@ -1139,6 +1165,9 @@ mod tests {
         save("place-none", render(Page::Place, &empty(), 0));
         save("vpn", render(Page::Vpn, &sample(), 0));
         save("vpn-none", render(Page::Vpn, &empty(), 0));
+        save("guest", render(Page::Guest, &sample(), 0));
+        save("guest-off", render(Page::Guest, &empty(), 0));
+        save("guest-menu", render_guest_menu(&sample(), 0));
         let mut double = sample();
         double.vpn.is_double = true;
         double.vpn.first_stop = Some(favorite("London"));

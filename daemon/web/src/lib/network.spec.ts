@@ -7,6 +7,8 @@ import {
     is_port,
     parse_site,
     rule_text,
+    wifi_name_problem,
+    wifi_password_problem,
     type Rule,
     type Vpn,
 } from './network';
@@ -24,6 +26,21 @@ Endpoint = vpn.example.com:51820
 `;
 
 describe('network', () => {
+    it('checks Wi-Fi names and passwords', () => {
+        expect(wifi_name_problem('Guest Wi-Fi')).toBeNull();
+        expect(wifi_name_problem('a'.repeat(32))).toBeNull();
+        expect(wifi_name_problem('a'.repeat(33))).toContain('too long');
+        expect(wifi_name_problem('🐳'.repeat(8))).toBeNull();
+        expect(wifi_name_problem('🐳'.repeat(9))).toContain('too long');
+        expect(wifi_name_problem(' ')).toContain('Enter');
+        expect(wifi_name_problem('a ')).toContain('space');
+        expect(wifi_password_problem('1234567')).toContain('at least 8');
+        expect(wifi_password_problem('12345678')).toBeNull();
+        expect(wifi_password_problem('a'.repeat(63))).toBeNull();
+        expect(wifi_password_problem('a'.repeat(64))).toContain('up to 63');
+        expect(wifi_password_problem('pässword1')).toContain('plain');
+    });
+
     it('checks config files', () => {
         expect(config_problem(CONFIG)).toBeNull();
         expect(config_problem(CONFIG.replaceAll('\n', '\r\n'))).toBeNull();

@@ -1,5 +1,6 @@
 //! More pages: radar, hunt, collection, network, QR code and settings.
 
+use crate::network::guest::{GuestInfo, GuestState};
 use crate::network::{Request, VpnInfo, VpnState};
 use qrcodegen::{QrCode, QrCodeEcc};
 use wifi_station::WifiState;
@@ -443,11 +444,16 @@ pub(super) fn qr(canvas: &mut Canvas, data: &ScreenData) {
         canvas.text_center("no QR code", 60, &FONT_6X10, DIM);
         return;
     };
+    draw_code(canvas, &code, 18, 103);
+}
+
+/// Draws it below `top`, in the middle of `height`.
+fn draw_code(canvas: &mut Canvas, code: &QrCode, top: i32, height: i32) {
     // the code must have a white border of four modules
     let modules = code.size() + 8;
-    let scale = 103 / modules;
+    let scale = height / modules;
     let size = modules * scale;
-    let (left, top) = ((W - size) / 2, 18 + (103 - size) / 2);
+    let (left, top) = ((W - size) / 2, top + (height - size) / 2);
     canvas.rect(left, top, size, size, TEXT);
     for y in 0..code.size() {
         for x in 0..code.size() {
@@ -648,6 +654,73 @@ pub(super) fn vpn(canvas: &mut Canvas, data: &ScreenData) {
         }
     }
     canvas.text_center("hold Menu: change", 110, &FONT_5X8, YELLOW);
+}
+
+/// Joins the guest Wi-Fi when a phone scans it
+fn wifi_code(guest: &GuestInfo) -> String {
+    let escaped = |text: &str| {
+        let mut out = String::new();
+        for c in text.chars() {
+            if matches!(c, '\\' | ';' | ',' | ':' | '"') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out
+    };
+    let name = escaped(&guest.name);
+    match &guest.password {
+        Some(password) => format!("WIFI:T:WPA;S:{name};P:{};;", escaped(password)),
+        None => format!("WIFI:T:nopass;S:{name};;"),
+    }
+}
+
+/// The guest Wi-Fi, with a code that lets phones join
+pub(super) fn guest(canvas: &mut Canvas, data: &ScreenData) {
+    let guest = &data.guest;
+    canvas.header("GUEST WI-FI", BLUE, data);
+    let (state, hint) = match guest.state {
+        GuestState::On => ("", ""),
+        GuestState::Off => ("Off", "hold Menu: turn on"),
+        GuestState::Starting => ("Starting...", ""),
+        GuestState::Failed => ("Can't start", "hold Menu: change"),
+    };
+    if guest.state != GuestState::On {
+        canvas.text_center(state, 36, &FONT_7X13_BOLD, TEXT);
+        canvas.text_center("Internet for guests,", 58, &FONT_6X10, DIM);
+        canvas.text_center("away from your stuff", 69, &FONT_6X10, DIM);
+        canvas.text_center(hint, 110, &FONT_5X8, YELLOW);
+        return;
+    }
+    if let Ok(code) = QrCode::encode_text(&wifi_code(guest), QrCodeEcc::Low) {
+        draw_code(canvas, &code, 17, 76);
+    }
+    for line in wrap(&guest.name, 20, 1) {
+        canvas.text_center(&line, 94, &FONT_6X10, TEXT);
+    }
+    let count = match guest.guests {
+        1 => "1 guest".to_string(),
+        n => format!("{n} guests"),
+    };
+    let line = match &guest.code {
+        Some(code) => format!("code {code}   {count}"),
+        None => count,
+    };
+    canvas.text_center(&line, 105, &FONT_5X8, YELLOW);
+    canvas.text_center("hold Menu: change", 114, &FONT_5X8, DIM);
+}
+
+/// What the guest Wi-Fi's menu does
+pub const GUEST_CHOICES: [Request; 2] = [Request::ToggleGuests, Request::NewGuestCode];
+
+pub fn render_guest_menu(data: &ScreenData, chosen: usize) -> Canvas {
+    let toggle = if data.guest.is_on {
+        "Turn off"
+    } else {
+        "Turn on"
+    };
+    let rows = [(toggle, "", false), ("New code", "", false)];
+    menu(data, "GUEST WI-FI", &rows, chosen, "wait to go back")
 }
 
 /// Confirms the mode

@@ -4,24 +4,40 @@
 //! come before the device's own rules and leave those alone. Nothing from the
 //! user gets into a rule without being parsed first.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
+
+use super::guest::{GUEST, GUEST_IP, PORTAL_PORT};
 
 pub const HOTSPOT: &str = "bridge0";
 pub const TUNNEL: &str = "rhvpn0";
 pub const DNS_PORT: u16 = 5354;
 
 /// Table, the device's chain and ours, which it calls first
-pub const JUMPS_V4: [(&str, &str, &str); 4] = [
+pub const JUMPS_V4: [(&str, &str, &str); 6] = [
+    ("filter", "INPUT", "RH_IN"),
+    ("filter", "FORWARD", "RH_GUEST"),
     ("mangle", "PREROUTING", "RH_PRE"),
     ("mangle", "FORWARD", "RH_FWD"),
     ("nat", "PREROUTING", "RH_DNS"),
     ("nat", "POSTROUTING", "RH_NAT"),
 ];
 pub const JUMPS_V6: [(&str, &str, &str); 1] = [("mangle", "PREROUTING", "RH_PRE")];
+
+/// Such as the home network that the device joined
+const NOT_THE_INTERNET: [&str; 8] = [
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "224.0.0.0/3",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -200,6 +216,9 @@ pub struct Plan {
     pub answers_dns: bool,
     /// Whether the kernel can tell who started a connection
     pub knows_direction: bool,
+    /// The guests who may use the internet, by MAC address, if there's a Wi-Fi
+    /// for guests
+    pub guests: Option<BTreeSet<String>>,
 }
 
 impl Plan {
@@ -226,10 +245,68 @@ impl Plan {
         }
     }
 
+    /// What guests may reach. Everything else of theirs is dropped.
+    fn guest_filter(&self) -> String {
+        let mut s = String::from("*filter\n:RH_IN - [0:0]\n:RH_GUEST - [0:0]\n");
+        let Some(guests) = &self.guests else {
+            return s + "COMMIT\n";
+        };
+        let mut add = |line: &str| {
+            s.push_str(line);
+            s.push('\n');
+        };
+        add(&format!("-A RH_IN ! -i {GUEST} -j RETURN"));
+        add("-A RH_IN -p udp -m udp --dport 67 -j ACCEPT");
+        for (protocol, port) in [("udp", DNS_PORT), ("tcp", DNS_PORT), ("tcp", PORTAL_PORT)] {
+            add(&format!(
+                "-A RH_IN -d {GUEST_IP}/32 -p {protocol} -m {protocol} --dport {port} -j ACCEPT"
+            ));
+        }
+        add("-A RH_IN -j DROP");
+        add(&format!(
+            "-A RH_GUEST -o {GUEST} -m state --state RELATED,ESTABLISHED -j ACCEPT"
+        ));
+        add(&format!("-A RH_GUEST -o {GUEST} -j DROP"));
+        add(&format!("-A RH_GUEST ! -i {GUEST} -j RETURN"));
+        for private in NOT_THE_INTERNET {
+            add(&format!("-A RH_GUEST -d {private} -j DROP"));
+        }
+        for mac in guests {
+            add(&format!(
+                "-A RH_GUEST -s {GUEST_IP}/24 -m mac --mac-source {mac} -j ACCEPT"
+            ));
+        }
+        add("-A RH_GUEST -j DROP\nCOMMIT");
+        s
+    }
+
+    /// Answers guests' DNS queries, and leads them to the welcome page.
+    fn guest_nat(&self) -> String {
+        let Some(guests) = &self.guests else {
+            return String::new();
+        };
+        let mut s = String::new();
+        for protocol in ["udp", "tcp"] {
+            s += &format!(
+                "-A RH_DNS -i {GUEST} -p {protocol} -m {protocol} --dport 53 \
+                 -j REDIRECT --to-ports {DNS_PORT}\n"
+            );
+        }
+        let web = format!("-A RH_DNS -i {GUEST} -p tcp -m tcp --dport 80");
+        let to_portal = format!("-j REDIRECT --to-ports {PORTAL_PORT}\n");
+        s += &format!("{web} -d {GUEST_IP}/32 {to_portal}");
+        for mac in guests {
+            s += &format!("{web} -m mac --mac-source {mac} -j RETURN\n");
+        }
+        s += &format!("{web} {to_portal}");
+        s + &format!("-A RH_NAT -s {GUEST_IP}/24 ! -o {GUEST} -j MASQUERADE\n")
+    }
+
     /// For `iptables-restore --noflush`, which empties the chains that it lists
     pub fn script_v4(&self) -> String {
         let ip = self.hotspot_ip;
-        let mut s = String::from("*mangle\n:RH_PRE - [0:0]\n:RH_RULES - [0:0]\n:RH_FWD - [0:0]\n");
+        let mut s = self.guest_filter();
+        s += "*mangle\n:RH_PRE - [0:0]\n:RH_RULES - [0:0]\n:RH_FWD - [0:0]\n";
         self.hide(&mut s, false);
         let mut add = |line: &str| {
             s.push_str(line);
@@ -270,7 +347,6 @@ impl Plan {
                 add(&line);
             }
         }
-        add(&format!("-A RH_FWD ! -i {HOTSPOT} -o {TUNNEL} -j DROP"));
         let wifi = wifi_station::STA_IFACE;
         add(&format!(
             "-A RH_FWD -i {wifi} -m state --state NEW,INVALID -j DROP"
@@ -281,6 +357,10 @@ impl Plan {
                  -j TCPMSS --clamp-mss-to-pmtu"
             ));
         }
+        for inside in [HOTSPOT, GUEST] {
+            add(&format!("-A RH_FWD -i {inside} -j RETURN"));
+        }
+        add(&format!("-A RH_FWD -o {TUNNEL} -j DROP"));
         add("COMMIT\n*nat\n:RH_DNS - [0:0]\n:RH_NAT - [0:0]");
         if self.answers_dns {
             for protocol in ["udp", "tcp"] {
@@ -290,8 +370,9 @@ impl Plan {
                 ));
             }
         }
-        add(&format!("-A RH_NAT -o {TUNNEL} -j MASQUERADE\nCOMMIT"));
-        s
+        add(&format!("-A RH_NAT -o {TUNNEL} -j MASQUERADE"));
+        s += &self.guest_nat();
+        s + "COMMIT\n"
     }
 
     pub fn script_v6(&self) -> String {
@@ -302,6 +383,8 @@ impl Plan {
             s.push_str(line);
             s.push('\n');
         };
+        // nothing of what guests may do needs it
+        add(&format!("-A RH_PRE -i {GUEST} -j DROP"));
         add(&format!("-A RH_PRE ! -i {HOTSPOT} -j RETURN"));
         for (mac, access) in &self.firewall.access {
             if *access == Access::Blocked {
@@ -366,6 +449,7 @@ mod tests {
             uses_vpn: false,
             answers_dns: false,
             knows_direction: true,
+            guests: None,
         }
     }
 
@@ -436,6 +520,33 @@ mod tests {
             plan.script_v4().matches("REDIRECT --to-ports 5354").count(),
             2
         );
+    }
+
+    #[test]
+    fn test_guests() {
+        let mut plan = plan(Firewall::default());
+        assert!(!plan.script_v4().contains("-A RH_GUEST"));
+        plan.guests = Some([MAC.to_string()].into());
+        let script = plan.script_v4();
+        let own = position(&script, "-A RH_GUEST -d 192.168.0.0/16 -j DROP");
+        let guest = format!("-A RH_GUEST -s 192.168.77.1/24 -m mac --mac-source {MAC} -j ACCEPT");
+        let guest = position(&script, &guest);
+        assert!(own < guest && guest < position(&script, "-A RH_GUEST -j DROP"));
+        // the web page isn't among what they reach
+        assert!(!script.contains("--dport 8080"));
+        let skip = "-A RH_DNS -i rhguest0 -p tcp -m tcp --dport 80";
+        let online = position(
+            &script,
+            &format!("{skip} -m mac --mac-source {MAC} -j RETURN"),
+        );
+        let portal = format!("{skip} -j REDIRECT --to-ports {PORTAL_PORT}");
+        assert!(online < position(&script, &portal));
+        position(&plan.script_v6(), "-A RH_PRE -i rhguest0 -j DROP");
+        // each table ends
+        assert_eq!(script.matches("COMMIT\n").count(), 3);
+        // the tunnel takes both, but nobody else
+        let tunnel = position(&script, "-A RH_FWD -o rhvpn0 -j DROP");
+        assert!(position(&script, "-A RH_FWD -i rhguest0 -j RETURN") < tunnel);
     }
 
     #[test]

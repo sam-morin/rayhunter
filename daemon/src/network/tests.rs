@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::firewall::{Access, Action, Protocol, Rule};
 use super::*;
@@ -12,6 +12,7 @@ struct FakeState {
     present: HashSet<String>,
     fast_path: bool,
     fails: Option<&'static str>,
+    files: HashMap<String, String>,
 }
 
 /// A device that only remembers what it's told
@@ -47,20 +48,52 @@ impl Fake {
             }
             "rule show" => {
                 let is_there = state.present.contains("rule");
-                let rule = "1000:\tfrom all iif bridge0 lookup 777 \n";
+                let rule = "1000:\tfrom all iif bridge0 lookup 777 \n\
+                            1000:\tfrom all iif rhguest0 [detached] lookup 777 \n";
                 return Ok(if is_there { rule } else { "" }.to_string());
             }
             _ if args.starts_with("rule add") => {
                 state.present.insert("rule".to_string());
             }
+            _ if args.starts_with("rule del iif rhguest0") => return Err("not there".to_string()),
             _ if args.starts_with("rule del") => {
                 let was_there = state.present.remove("rule");
                 return was_there.then(String::new).ok_or("not there".to_string());
             }
             _ => {}
         }
-        if program == "rmmod" {
-            state.fast_path = false;
+        match program {
+            "rmmod" => state.fast_path = false,
+            "hostapd_cli" => {
+                let is_up = args.contains("wlan0") || state.files.contains_key("/proc/7/cmdline");
+                return Ok(if is_up {
+                    "state=ENABLED\nfreq=2447\nchannel=8\n"
+                } else {
+                    "Failed to connect\n"
+                }
+                .to_string());
+            }
+            // programs of guests have the number 7 and 8, the hotspot's has 5
+            "hostapd" | "dnsmasq" => {
+                let (pid, name) = match program {
+                    "dnsmasq" => ("8", "/tmp/rhguest-dnsmasq"),
+                    _ if args.contains("rhguest") => ("7", "/tmp/rhguest-hostapd"),
+                    _ => ("5", "/tmp/hostapd_wlan0"),
+                };
+                let files = &mut state.files;
+                files.insert(format!("{name}.pid"), format!("{pid}\n"));
+                files.insert(format!("/proc/{pid}/cmdline"), args.to_string());
+            }
+            "kill" => {
+                state.files.remove(&format!("/proc/{args}/cmdline"));
+            }
+            "ip" if args == "neigh show dev rhguest0" => {
+                return Ok("192.168.77.10 lladdr aa:bb:cc:dd:ee:07 REACHABLE\n".to_string());
+            }
+            "iw" if args.ends_with("station dump") => {
+                return Ok("Station 58:00:00:00:00:01 (on wlan0)\n".to_string());
+            }
+            _ => {}
         }
         state.log.push(line + input);
         Ok(String::new())
@@ -72,8 +105,20 @@ impl Fake {
                 "shortcut_fe_cm 7316 0 - Live 0xbf02c000 (O)\n".to_string()
             }
             "/proc/sys/net/ipv4/ip_forward" => "1\n".to_string(),
-            _ => String::new(),
+            "/sys/class/net/wlan0/address" => "58:00:00:00:00:01\n".to_string(),
+            _ => self.file(path),
         }
+    }
+
+    pub fn write(&self, path: &str, text: &str) -> Result<(), String> {
+        let mut state = self.0.lock().unwrap();
+        state.files.insert(path.to_string(), text.to_string());
+        Ok(())
+    }
+
+    fn file(&self, path: &str) -> String {
+        let state = self.0.lock().unwrap();
+        state.files.get(path).cloned().unwrap_or_default()
     }
 
     fn take_log(&self) -> Vec<String> {
@@ -127,8 +172,9 @@ async fn test_changes_nothing_until_asked() {
     control.tick().await;
     let log = fake.take_log();
     assert!(
-        log.iter()
-            .all(|line| line.contains(" -F ") || line.contains(" -X ") || line.contains("flush")),
+        log.iter().all(|line| [" -F ", " -X ", "flush", " del"]
+            .iter()
+            .any(|t| line.contains(t))),
         "{log:?}"
     );
     assert_eq!(control.info().await.vpn.server, None);
@@ -430,4 +476,196 @@ fn test_reads_settings_from_before_double_vpn() {
     );
     let vpn: Vpn = serde_json::from_str(&json).unwrap();
     assert!(!vpn.is_double && vpn.first_stop.is_none());
+}
+
+const WIFI_XML: &str = "/usrdata/data/usr/wlan/wlan_conf_6174.xml";
+const WIFI_CONFIG: &str = "/tmp/hostapd_wlan0.conf";
+
+fn give_hotspot(fake: &Fake) {
+    let xml = "<wlan><Basic_0><ssid>Old</ssid><psk>old-password</psk></Basic_0></wlan>";
+    fake.write(WIFI_XML, xml).unwrap();
+    let config = "interface=wlan0\nssid=Old\nwpa_passphrase=old-password\n";
+    fake.write(WIFI_CONFIG, config).unwrap();
+    fake.write("/tmp/hostapd_wlan0.pid", "5\n").unwrap();
+    let command = "hostapd -B x -P /tmp/hostapd_wlan0.pid";
+    fake.write("/proc/5/cmdline", command).unwrap();
+}
+
+#[tokio::test]
+async fn test_hotspot_comes_back() {
+    let folder = tempfile::tempdir().unwrap();
+    let (control, fake) = control(folder.path());
+    give_hotspot(&fake);
+    let change = |name: &str, password: Option<&str>| HotspotChange {
+        name: name.to_string(),
+        password: password.map(str::to_string),
+    };
+    assert_eq!(control.info().await.hotspot.name, "Old");
+    for (name, password) in [
+        ("Old", None),
+        ("", None),
+        ("a\nb", None),
+        ("New", Some("short")),
+    ] {
+        let result = control.change_hotspot(change(name, password)).await;
+        assert!(result.is_err(), "{name:?}");
+    }
+    fake.take_log();
+    let info = control.change_hotspot(change("New", None)).await.unwrap();
+    assert_eq!(info.hotspot.name, "New");
+    assert!(info.hotspot.undo_secs.is_some_and(|secs| secs > 290));
+    assert!(
+        !serde_json::to_string(&info)
+            .unwrap()
+            .contains("old-password")
+    );
+    // the web page gets its answer first
+    assert!(!fake.take_log().join("\n").contains("hostapd -B"));
+    control.tick().await;
+    let log = fake.take_log().join("\n");
+    assert!(log.find("kill 5").unwrap() < log.find("hostapd -B").unwrap());
+    assert!(
+        fake.file(WIFI_CONFIG)
+            .contains("ssid=New\nwpa_passphrase=old-password")
+    );
+
+    // nobody kept the second change either
+    let second = change("Newer", Some("new-password"));
+    control.change_hotspot(second).await.unwrap();
+    control.tick().await;
+    assert!(
+        fake.file(WIFI_CONFIG)
+            .contains("ssid=Newer\nwpa_passphrase=new-password")
+    );
+    control.inner.lock().await.old_hotspot.as_mut().unwrap().1 -= UNDO_HOTSPOT_AFTER;
+    control.tick().await;
+    assert!(
+        fake.file(WIFI_CONFIG)
+            .contains("ssid=Old\nwpa_passphrase=old-password")
+    );
+    assert!(
+        fake.file(WIFI_XML)
+            .contains("<ssid>Old</ssid><psk>old-password</psk>")
+    );
+    assert!(!folder.path().join("old-hotspot.json").exists());
+
+    // it can still be undone after a restart, unless it was kept
+    control.change_hotspot(change("New", None)).await.unwrap();
+    let (again, other) = self::control(folder.path());
+    give_hotspot(&other);
+    assert!(again.info().await.hotspot.undo_secs.is_some());
+    control.keep_hotspot().await.unwrap();
+    let (again, _) = self::control(folder.path());
+    assert_eq!(again.info().await.hotspot.undo_secs, None);
+    control.tick().await;
+    // the device's own software brings the old one back
+    let old = fake.file(WIFI_CONFIG).replace("ssid=New", "ssid=Old");
+    fake.write(WIFI_CONFIG, &old).unwrap();
+    control.inner.lock().await.checked_at = None;
+    control.tick().await;
+    assert!(fake.file(WIFI_CONFIG).contains("ssid=New"));
+}
+
+#[tokio::test]
+async fn test_guests() {
+    let _dns = DNS.lock().await;
+    let folder = tempfile::tempdir().unwrap();
+    let (control, fake) = control(folder.path());
+    give_hotspot(&fake);
+    let info = control.info().await;
+    assert!(!info.guest.is_on && info.guest.guests.is_empty());
+    // the device itself doesn't count
+    assert!(info.devices.is_empty());
+    fake.take_log();
+
+    let change = |json: &str| serde_json::from_str::<GuestChange>(json).unwrap();
+    let on = change(r#"{"is_on":true,"name":"Visitors","code":"1234","limit_mins":60}"#);
+    let info = control.change_guests(on).await.unwrap();
+    assert_eq!(info.guest.state, guest::GuestState::On);
+    let log = fake.take_log();
+    let position = |text: &str| log.iter().position(|line| line.contains(text)).unwrap();
+    // nobody can join before the firewall is ready
+    assert!(position("-A RH_GUEST -j DROP") < position("interface add rhguest0"));
+    assert!(position("addr add 192.168.77.1/24 dev rhguest0") < position("hostapd -B"));
+    // nobody could join if it had another MAC address than the driver gave it
+    assert!(!log.iter().any(|line| line.contains("rhguest0 address")));
+    assert!(fake.file("/tmp/rhguest-hostapd.conf").contains("channel=8"));
+    assert!(*control.inner.lock().await.guests_up.borrow());
+
+    const MAC: &str = "aa:bb:cc:dd:ee:07";
+    let mac = control.guest_mac(Ipv4Addr::new(192, 168, 77, 10)).await;
+    assert_eq!(mac.as_deref(), Some(MAC));
+    assert_eq!(
+        control.guest_mac(Ipv4Addr::new(192, 168, 77, 11)).await,
+        None
+    );
+    let allow = format!("--mac-source {MAC} -j ACCEPT");
+    assert!(!log.join("\n").contains(&allow));
+    assert!(matches!(
+        control.welcome_guest(MAC).await,
+        Standing::Online(Some(_))
+    ));
+    assert!(fake.take_log().join("\n").contains(&allow));
+    let guest = control.info().await.guest.guests.remove(0);
+    assert!(guest.is_welcomed && guest.left_secs.is_some_and(|secs| secs > 3500));
+    let info = control.remove_guest(MAC).await.unwrap();
+    assert!(!info.guest.guests[0].is_welcomed);
+    let log = fake.take_log().join("\n");
+    assert!(log.contains("*filter") && !log.contains(&allow));
+
+    // it waits for the device to join a network, but not forever
+    control.join_wifi_first().await;
+    control.inner.lock().await.stop_guests().await;
+    control.inner.lock().await.guests.checked_at = None;
+    control.tick().await;
+    assert_eq!(control.screen().1.state, guest::GuestState::Starting);
+    assert!(!control.wifi_changed(&WifiState::Recovering).await);
+    assert!(control.wifi_changed(&WifiState::Connected).await);
+    control.tick().await;
+    assert_eq!(control.screen().1.state, guest::GuestState::Starting);
+    assert!(control.wifi_changed(&WifiState::Failed).await);
+    control.tick().await;
+    assert_eq!(control.screen().1.state, guest::GuestState::On);
+    fake.take_log();
+
+    // somebody ends all Wi-Fi programs
+    fake.0.lock().unwrap().files.remove("/proc/7/cmdline");
+    control.inner.lock().await.guests.checked_at = None;
+    control.tick().await;
+    assert!(fake.take_log().join("\n").contains("hostapd -B -P"));
+    assert_eq!(control.screen().1.guests, 1);
+
+    let info = control
+        .change_guests(change(r#"{"is_on":false}"#))
+        .await
+        .unwrap();
+    assert_eq!(info.guest.state, guest::GuestState::Off);
+    assert!(fake.take_log().join("\n").contains("dev rhguest0 del"));
+    assert!(!*control.inner.lock().await.guests_up.borrow());
+    assert!(!fake.has("iptables -t filter FORWARD -j RH_GUEST"));
+    let (again, _) = self::control(folder.path());
+    assert_eq!(again.info().await.guest.name, "Visitors");
+}
+
+#[tokio::test]
+async fn test_guest_wifi_that_fails() {
+    let _dns = DNS.lock().await;
+    let folder = tempfile::tempdir().unwrap();
+    let (control, fake) = control(folder.path());
+    give_hotspot(&fake);
+    fake.0.lock().unwrap().fails = Some("rhguest-hostapd.conf");
+    let on = GuestChange {
+        is_on: Some(true),
+        ..Default::default()
+    };
+    let info = control.change_guests(on).await.unwrap();
+    assert_eq!(info.guest.state, guest::GuestState::Failed);
+    assert!(info.guest.error.is_some());
+    // it cleans up, and the rest goes on
+    let log = fake.take_log().join("\n");
+    assert!(log.contains("dev rhguest0 del"));
+    assert_eq!(control.inner.lock().await.problem, None);
+    // it doesn't try all the time
+    control.tick().await;
+    assert!(!fake.take_log().join("\n").contains("interface add"));
 }

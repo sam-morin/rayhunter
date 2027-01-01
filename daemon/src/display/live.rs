@@ -10,6 +10,7 @@ use rayhunter::measurements::{Measurement, Reading};
 
 use crate::battery::BatteryState;
 use crate::network::VpnInfo;
+use crate::network::guest::GuestInfo;
 use wifi_station::WifiStatus;
 
 use crate::display::DisplayState;
@@ -82,6 +83,7 @@ pub struct Surroundings {
     pub disk: Option<Disk>,
     pub wifi: WifiStatus,
     pub vpn: VpnInfo,
+    pub guest: GuestInfo,
     pub port: u16,
     pub settings: ScreenSettings,
     pub colorblind_mode: bool,
@@ -407,6 +409,7 @@ impl LiveData {
             latest_towers: self.collection.latest(4),
             wifi: surroundings.wifi,
             vpn: surroundings.vpn,
+            guest: surroundings.guest,
             port: surroundings.port,
             settings: surroundings.settings,
             storage: surroundings.disk.map(|disk| Storage {

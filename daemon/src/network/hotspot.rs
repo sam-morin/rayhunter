@@ -1,0 +1,199 @@
+//! The name and password of the hotspot
+//!
+//! The device's own software keeps them in an XML file, from which it writes
+//! the config of hostapd whenever it starts. Both are changed here, as that
+//! software only reads the file when the device starts.
+
+use serde::{Deserialize, Serialize};
+
+const SECTION: (&str, &str) = ("<Basic_0>", "</Basic_0>");
+const NAME: &str = "ssid";
+const PASSWORD: &str = "psk";
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Credentials {
+    pub name: String,
+    pub password: String,
+}
+
+/// What to change about the hotspot
+#[derive(Clone, Deserialize)]
+#[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
+pub struct HotspotChange {
+    pub name: String,
+    /// Stays the same without one
+    pub password: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
+pub struct HotspotInfo {
+    pub name: String,
+    /// How long until the old name and password return, unless the new ones are
+    /// kept
+    pub undo_secs: Option<u64>,
+}
+
+pub fn check_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.trim() != name {
+        return Err("the name can't be empty, or start or end with a space".to_string());
+    }
+    if name.len() > 32 || name.chars().any(char::is_control) {
+        return Err("the name is too long or has characters that don't work".to_string());
+    }
+    Ok(())
+}
+
+pub fn check_password(password: &str) -> Result<(), String> {
+    let is_plain = password.bytes().all(|c| (b' '..=b'~').contains(&c));
+    if !(8..=63).contains(&password.len()) || !is_plain {
+        return Err("the password needs 8 to 63 plain characters".to_string());
+    }
+    Ok(())
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn unescape(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('&') {
+        let (entity, after) = after.split_once(';')?;
+        out.push_str(before);
+        out.push(match entity {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => {
+                let number = entity.strip_prefix('#')?;
+                let code = match number.strip_prefix('x') {
+                    Some(hex) => u32::from_str_radix(hex, 16),
+                    None => number.parse(),
+                };
+                char::from_u32(code.ok()?)?
+            }
+        });
+        rest = after;
+    }
+    Some(out + rest)
+}
+
+/// Where the value of a tag is, for the 2.4 GHz network
+fn find(xml: &str, tag: &str) -> Option<(usize, usize)> {
+    let start = xml.find(SECTION.0)?;
+    let end = start + xml[start..].find(SECTION.1)?;
+    let open = format!("<{tag}>");
+    let from = start + xml[start..end].find(&open)? + open.len();
+    let to = from + xml[from..end].find(&format!("</{tag}>"))?;
+    Some((from, to))
+}
+
+pub fn read_xml(xml: &str) -> Option<Credentials> {
+    let value = |tag| {
+        let (from, to) = find(xml, tag)?;
+        unescape(&xml[from..to])
+    };
+    Some(Credentials {
+        name: value(NAME)?,
+        password: value(PASSWORD)?,
+    })
+}
+
+/// Returns nothing if the file isn't as expected.
+pub fn change_xml(xml: &str, new: &Credentials) -> Option<String> {
+    let mut xml = xml.to_string();
+    for (tag, value) in [(NAME, &new.name), (PASSWORD, &new.password)] {
+        let (from, to) = find(&xml, tag)?;
+        xml.replace_range(from..to, &escape(value));
+    }
+    (read_xml(&xml).as_ref() == Some(new)).then_some(xml)
+}
+
+pub fn read_config(config: &str) -> Option<Credentials> {
+    let value = |key| config.lines().find_map(|line| line.strip_prefix(key));
+    Some(Credentials {
+        name: value("ssid=")?.to_string(),
+        password: value("wpa_passphrase=")?.to_string(),
+    })
+}
+
+/// Changes the config of hostapd.
+pub fn change_config(config: &str, new: &Credentials) -> Option<String> {
+    read_config(config)?;
+    let mut out = String::new();
+    for line in config.lines() {
+        if line.starts_with("ssid=") {
+            out += &format!("ssid={}", new.name);
+        } else if line.starts_with("wpa_passphrase=") {
+            out += &format!("wpa_passphrase={}", new.password);
+        } else {
+            out += line;
+        }
+        out.push('\n');
+    }
+    (read_config(&out).as_ref() == Some(new)).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const XML: &str = "<?xml version=\"1.0\"?>\n<wlan><Basic_0><state>1</state>\
+        <ssid>Old &amp; gold</ssid><psk>old-password</psk></Basic_0>\
+        <Basic_1><ssid>Five</ssid><psk>five-password</psk></Basic_1>\
+        <STA><ap_ssid>x</ap_ssid></STA></wlan>\n";
+
+    #[test]
+    fn test_xml() {
+        assert_eq!(read_xml(XML).unwrap().name, "Old & gold");
+        let new = Credentials {
+            name: "A <b> \"c\" \u{1f433}".to_string(),
+            password: "p&ss;w<rd>'".to_string(),
+        };
+        let changed = change_xml(XML, &new).unwrap();
+        assert!(read_xml(&changed).unwrap() == new);
+        // nothing else changes
+        let old = read_xml(XML).unwrap();
+        assert_eq!(change_xml(&changed, &old).unwrap(), XML);
+        assert!(change_xml("<wlan></wlan>", &new).is_none());
+        assert_eq!(unescape("&#233;&#xe9;").unwrap(), "\u{e9}\u{e9}");
+        assert_eq!(unescape("a & b"), None);
+    }
+
+    #[test]
+    fn test_config() {
+        let config =
+            "interface=wlan0\nssid=Old\nignore_broadcast_ssid=0\nwpa_passphrase=12345678\n";
+        let new = Credentials {
+            name: "New one".to_string(),
+            password: "a=b ssid=c".to_string(),
+        };
+        let changed = change_config(config, &new).unwrap();
+        assert_eq!(
+            changed,
+            "interface=wlan0\nssid=New one\nignore_broadcast_ssid=0\nwpa_passphrase=a=b ssid=c\n"
+        );
+        // an open network
+        assert!(change_config("ssid=Old\n", &new).is_none());
+    }
+
+    #[test]
+    fn test_checks() {
+        assert!(check_name("Guest Wi-Fi").is_ok());
+        let long = "a".repeat(33);
+        for name in ["", " a", "a\nbridge=x", long.as_str()] {
+            assert!(check_name(name).is_err(), "{name:?}");
+        }
+        assert!(check_password("12345678").is_ok());
+        let long = "a".repeat(64);
+        for password in ["1234567", "12345678\n", "p\u{e4}ssword", long.as_str()] {
+            assert!(check_password(password).is_err(), "{password:?}");
+        }
+    }
+}
