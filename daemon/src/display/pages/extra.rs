@@ -502,8 +502,8 @@ pub fn render_settings(data: &ScreenData, chosen: Option<usize>) -> Canvas {
         Some(_) => "tap: next  hold: change",
     };
     canvas.text_center(hint, 110, &FONT_5X8, YELLOW);
-    canvas.dots(Page::Settings);
-    canvas.themed(settings.theme)
+    canvas.dots(Page::Settings, data);
+    canvas.themed(settings)
 }
 
 /// A list to go through with the button. Each row has a name, something short
@@ -538,7 +538,7 @@ fn menu(
     }
     canvas.text_center("tap: next   hold: choose", 106, &FONT_5X8, YELLOW);
     canvas.text_center(hint, 116, &FONT_5X8, DIM);
-    canvas.themed(data.settings.theme)
+    canvas.themed(&data.settings)
 }
 
 /// The list of modes, and the device's own menu after them
@@ -743,7 +743,7 @@ pub fn render_mode_set(data: &ScreenData) -> Canvas {
     for (i, line) in text.into_iter().enumerate() {
         canvas.text_center(line, 74 + i as i32 * 12, &FONT_5X8, TEXT);
     }
-    canvas.themed(data.settings.theme)
+    canvas.themed(&data.settings)
 }
 
 /// How long both buttons must be held to restart the device
@@ -792,7 +792,7 @@ pub fn render_new_tower(data: &ScreenData, frame: u32) -> Canvas {
     }
     let count = format!("#{} in your collection", data.collected);
     canvas.text_center(&count, 84, &FONT_5X8, YELLOW);
-    canvas.themed(data.settings.theme)
+    canvas.themed(&data.settings)
 }
 
 /// Tells that a tower isn't normal for this place, which is often harmless.
@@ -823,7 +823,7 @@ pub fn render_marked(data: &ScreenData) -> Canvas {
         None => "but not recording",
     };
     canvas.text_center(text, 64, &FONT_6X10, TEXT);
-    canvas.themed(data.settings.theme)
+    canvas.themed(&data.settings)
 }
 
 #[cfg(test)]

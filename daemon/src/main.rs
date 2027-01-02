@@ -35,6 +35,7 @@ use crate::display::collection::Collection;
 use crate::display::coverage::Coverage;
 use crate::display::encounters::Encounters;
 use crate::display::journal::Journal;
+use crate::display::layout_api;
 use crate::display::live::SharedLiveData;
 use crate::display::places::Places;
 use crate::display::player::PageSources;
@@ -111,6 +112,10 @@ fn get_router() -> AppRouter {
         .route("/api/config", post(set_config))
         .route("/api/screen-settings", get(get_screen_settings))
         .route("/api/screen-settings", post(set_screen_settings))
+        .route("/api/screen-layout", get(layout_api::get_layout))
+        .route("/api/screen-layout", post(layout_api::set_layout))
+        .route("/api/screen-layout/show", post(layout_api::show_page))
+        .route("/api/screen-layout/preview", post(layout_api::preview_page))
         .route("/api/recording-title/{name}", post(set_recording_title))
         .route("/api/live", get(get_live))
         .route("/api/map", get(get_map))

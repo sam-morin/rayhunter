@@ -19,7 +19,6 @@
     import ExpandableInput from './ExpandableInput.svelte';
     import CheckboxField from './CheckboxField.svelte';
     import FormField from './FormField.svelte';
-    import ScreenSettings from './ScreenSettings.svelte';
 
     let { shown }: { shown: boolean } = $props();
     let config = $state<Config | null>(null);
@@ -163,13 +162,15 @@
         <p class="py-4 text-center">Loading settings…</p>
     {:else if config}
         {#if saved_ui_level === 5}
-            <SettingsSection
-                title="Screen"
-                about="Stealth, theme and what the pages do. Changes apply right away."
-                open
-            >
-                <ScreenSettings {shown} />
-            </SettingsSection>
+            <a href="#screen" class="card flex items-center justify-between gap-4">
+                <span>
+                    <span class="block font-semibold">Screen</span>
+                    <span class="quiet text-sm"
+                        >Choose, order and build the pages, and change the theme</span
+                    >
+                </span>
+                <span aria-hidden="true">→</span>
+            </a>
         {/if}
         <form
             class="flex flex-col gap-3"

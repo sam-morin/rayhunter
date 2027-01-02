@@ -32,6 +32,7 @@
     import NetworkTab from '$lib/components/NetworkTab.svelte';
     import NoDiagMessagesAlert from '$lib/components/NoDiagMessagesAlert.svelte';
     import RecordingsTab from '$lib/components/RecordingsTab.svelte';
+    import ScreenTab from '$lib/components/ScreenTab.svelte';
     import SystemTab from '$lib/components/SystemTab.svelte';
     import ThemeToggle from '$lib/components/ThemeToggle.svelte';
     import TrafficTab from '$lib/components/TrafficTab.svelte';
@@ -59,6 +60,11 @@
             icon: 'M12 3l8 3v6c0 4.5-3.3 8-8 9-4.7-1-8-4.5-8-9V6l8-3ZM8.5 12l2.5 2.5 4.5-5',
         },
         {
+            id: 'screen',
+            label: 'Screen',
+            icon: 'M5 3h14v18H5zM8 6h8v8H8zM9 18h.01M15 18h.01',
+        },
+        {
             id: 'settings',
             label: 'Settings',
             icon: 'M4 7h10M18 7h2M4 17h2M10 17h10M16 5v4M8 15v4',
@@ -70,7 +76,7 @@
         },
     ];
     /** On a phone, there's only room for the others */
-    const NOT_ON_PHONES = 'system';
+    const NOT_ON_PHONES = ['screen', 'system'];
     const LINKS = [
         { label: 'Docs', href: 'https://efforg.github.io/rayhunter/' },
         { label: 'Report an issue', href: 'https://github.com/EFForg/rayhunter/issues' },
@@ -146,7 +152,13 @@
 <svelte:head><title>Rayhunter</title></svelte:head>
 <svelte:window onhashchange={read_tab} />
 
-{#snippet tab_links(tabs: typeof TABS, style: string, active: string, inactive: string)}
+{#snippet tab_links(
+    tabs: typeof TABS,
+    style: string,
+    active: string,
+    inactive: string,
+    icon_style: string
+)}
     {#each tabs as { id, label, icon } (id)}
         <a
             href="#{id}"
@@ -155,7 +167,7 @@
         >
             <svg
                 viewBox="0 0 24 24"
-                class="h-5 w-5"
+                class="h-5 w-5 {icon_style}"
                 fill="none"
                 stroke="currentColor"
                 stroke-width="2"
@@ -174,9 +186,10 @@
         <nav class="hidden gap-1 md:flex" aria-label="Pages">
             {@render tab_links(
                 TABS,
-                'flex items-center gap-2 rounded-lg px-2 py-2 text-sm font-semibold lg:px-3',
+                'flex items-center gap-2 rounded-lg px-2 py-2 text-sm font-semibold',
                 'bg-white/20',
-                'hover:bg-white/10'
+                'hover:bg-white/10',
+                'hidden xl:block'
             )}
         </nav>
         <div class="ml-auto flex items-center gap-4 text-sm">
@@ -187,11 +200,13 @@
                             ? 'bg-[#53e06a]'
                             : 'bg-warning'}"
                     ></span>
-                    {#if update_error !== undefined}
-                        Offline
-                    {:else}
-                        {current_entry ? 'Recording' : 'Not recording'}
-                    {/if}
+                    <span class="md:hidden lg:inline">
+                        {#if update_error !== undefined}
+                            Offline
+                        {:else}
+                            {current_entry ? 'Recording' : 'Not recording'}
+                        {/if}</span
+                    >
                 </a>
             {/if}
             {#if battery}
@@ -253,6 +268,8 @@
             <TowersTab {towers} {marks} />
         {:else if tab === 'network'}
             <NetworkTab />
+        {:else if tab === 'screen'}
+            <ScreenTab />
         {:else if tab === 'system'}
             <SystemTab {live} stats={system_stats} is_recording={!!current_entry} />
         {/if}
@@ -289,9 +306,10 @@
     aria-label="Pages"
 >
     {@render tab_links(
-        TABS.filter(({ id }) => id !== NOT_ON_PHONES),
+        TABS.filter(({ id }) => !NOT_ON_PHONES.includes(id)),
         'flex min-w-0 flex-1 flex-col items-center gap-1 py-2 text-[10px] font-semibold',
         'text-blue-600 dark:text-blue-400',
-        'text-gray-500 dark:text-gray-400'
+        'text-gray-500 dark:text-gray-400',
+        ''
     )}
 </nav>

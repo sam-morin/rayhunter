@@ -80,7 +80,10 @@ export interface Config {
 export interface ScreenSettings {
     stay_on: 'half_minute' | 'five_minutes' | 'charging' | 'always';
     auto_flip: boolean;
-    theme: 'ocean' | 'game_boy' | 'matrix' | 'amber';
+    theme: 'ocean' | 'game_boy' | 'matrix' | 'amber' | 'own';
+    /** The colors of the user's own theme, as `#rrggbb` */
+    dark: string;
+    light: string;
     new_tower_popup: boolean;
     unusual_tower_alert: boolean;
     stealth: boolean;

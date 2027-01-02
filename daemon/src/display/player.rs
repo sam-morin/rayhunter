@@ -21,6 +21,7 @@ use crate::display::DisplayState;
 use crate::display::buttons::{Key, KeyEvent, run_button_threads};
 use crate::display::collection;
 use crate::display::generic_framebuffer::GenericFramebuffer;
+use crate::display::layout::ScreenLayout;
 use crate::display::live::{Disk, SharedLiveData, Surroundings};
 use crate::display::pages::{
     GUEST_CHOICES, Page, RESTART_HELD, SETTINGS_ROWS, SIZE, Warning, render, render_alert,
@@ -32,7 +33,7 @@ use crate::display::settings::{ScreenSettings, SettingsStore, StayOn};
 use crate::display::stock_screen::StockScreen;
 use crate::stats::DiskStats;
 
-/// How long each page shows if nobody presses anything
+/// How long until the next page after a menu or a message
 const ROTATE_EVERY: Duration = Duration::from_secs(10);
 /// How long a page stays after someone chose it
 const CHOSEN_FOR: Duration = Duration::from_secs(60);
@@ -102,6 +103,11 @@ struct Held {
 
 struct Player {
     page: Page,
+    layout: Arc<ScreenLayout>,
+    /// A hidden page that the web page asked for
+    peeked: Option<Page>,
+    /// A page that shows even if it's hidden
+    needed: Option<Page>,
     next_page_at: Instant,
     alert: Option<EventType>,
     aside_until: Option<Instant>,
@@ -161,6 +167,9 @@ impl Player {
     fn new(now: Instant) -> Self {
         Player {
             page: Page::Home,
+            layout: Default::default(),
+            peeked: None,
+            needed: None,
             next_page_at: now + ROTATE_EVERY,
             alert: None,
             aside_until: None,
@@ -372,7 +381,7 @@ impl Player {
         if self.secret_taps.len() >= SECRET_TAPS {
             self.settings.stealth = false;
             self.settings_changed = true;
-            self.page = Page::Home;
+            self.page = self.layout.first();
             self.next_page_at = now + CHOSEN_FOR;
             self.stealth_changed(now);
         }
@@ -402,6 +411,22 @@ impl Player {
         }
     }
 
+    /// Shows a page because the web page asked for it, even a hidden one.
+    fn show(&mut self, page: Page, now: Instant) {
+        if self.settings.stealth {
+            return;
+        }
+        self.chosen_mode = None;
+        self.chosen_vpn = None;
+        self.chosen_guest = None;
+        self.chosen_setting = None;
+        self.aside_until = None;
+        self.page = page;
+        self.peeked = Some(page);
+        self.next_page_at = now + CHOSEN_FOR;
+        self.wake(now);
+    }
+
     fn menu_tapped(&mut self, now: Instant) {
         self.last_used = now;
         if let Some(mode) = &mut self.chosen_mode {
@@ -413,7 +438,7 @@ impl Player {
         } else if let Some(row) = &mut self.chosen_setting {
             *row = (*row + 1) % SETTINGS_ROWS;
         } else {
-            self.page = self.page.next();
+            self.page = self.layout.next(self.page, self.needed);
             self.next_page_at = now + CHOSEN_FOR;
         }
     }
@@ -616,9 +641,16 @@ impl Player {
         }
         if now >= self.next_page_at && self.menu_down_at.is_none() {
             if self.settings.auto_flip {
-                self.page = self.page.next_automatic();
+                self.page = self.layout.next_automatic(self.page);
             }
-            self.next_page_at = now + ROTATE_EVERY;
+            self.next_page_at = now + self.layout.time_for(self.page);
+        }
+        if self.peeked != Some(self.page) {
+            self.peeked = None;
+            if !self.layout.shown(self.needed).contains(&self.page) {
+                // it was just hidden or deleted
+                self.page = self.layout.next(self.page, self.needed);
+            }
         }
         View::Page(self.page)
     }
@@ -779,6 +811,8 @@ pub fn run_pages(
         // after a restart in stealth mode, nothing of ours is on the screen yet
         player.settings = settings.get();
         let mut page_store = settings.page_store();
+        player.layout = settings.layout.get();
+        player.page = player.layout.first();
         if !settings.get().auto_flip
             && let Some(page) = page_store.get()
         {
@@ -801,11 +835,17 @@ pub fn run_pages(
             if !player.settings_changed {
                 player.set_settings(settings.get(), now);
             }
+            player.layout = settings.layout.get();
+            around.layout = player.layout.clone();
+            if let Some(page) = settings.layout.take_wanted() {
+                player.show(page, now);
+            }
             around.wifi = wifi.read().await.clone();
             if let Some(network) = &network {
                 let screen = network.screen();
                 (around.vpn, around.guest) = (screen.vpn, screen.guest);
                 around.is_hotspot_on = screen.is_hotspot_on;
+                player.needed = (!screen.is_hotspot_on).then_some(Page::Guest);
                 player.has_guests = true;
                 player.vpn_rows = vpn_choices(&around.vpn).len();
             }
@@ -832,6 +872,8 @@ pub fn run_pages(
                 }
             }
 
+            around.settings = player.settings;
+            settings.layout.showing(state, around.clone());
             let view = player.view(now);
             stock_screen.set_hidden(view != View::Aside).await;
             if std::mem::take(&mut player.wants_restart) {
@@ -936,7 +978,7 @@ pub fn run_pages(
             }
 
             let is_moving = match view {
-                View::Page(page) => page.is_animated(),
+                View::Page(page) => page.is_animated(&player.layout),
                 View::Alert(_) | View::NewTower | View::UnusualTower => true,
                 _ => false,
             };
@@ -1171,6 +1213,33 @@ mod tests {
         }
         assert_eq!(test.press(MENU, 800), View::Page(Page::Vpn));
         assert_eq!(test.player.wants_vpn, Some(1));
+    }
+
+    #[test]
+    fn test_own_layout() {
+        let mut test = Test::new();
+        let mut layout = ScreenLayout::default();
+        for slot in &mut layout.pages {
+            slot.is_shown = matches!(slot.page, Page::Home | Page::Radar | Page::Settings);
+            slot.seconds = if slot.page == Page::Radar { 30 } else { 5 };
+        }
+        test.player.layout = Arc::new(layout.clean());
+        test.player.next_page_at = test.now + Duration::from_secs(5);
+        assert_eq!(test.wait(5_000), View::Page(Page::Radar));
+        assert_eq!(test.wait(29_000), View::Page(Page::Radar));
+        assert_eq!(test.wait(1_000), View::Page(Page::Home));
+        // hidden while it's showing
+        test.player.wake(test.now);
+        test.player.page = Page::Tower;
+        assert_eq!(test.wait(100), View::Page(Page::Radar));
+        assert_eq!(test.press(MENU, 100), View::Page(Page::Settings));
+        // the web page may still show it
+        test.player.show(Page::Tower, test.now);
+        assert_eq!(test.wait(100), View::Page(Page::Tower));
+        assert_eq!(test.press(MENU, 100), View::Page(Page::Radar));
+        // the way to turn the hotspot on
+        test.player.needed = Some(Page::Guest);
+        assert_eq!(test.press(MENU, 100), View::Page(Page::Guest));
     }
 
     #[test]

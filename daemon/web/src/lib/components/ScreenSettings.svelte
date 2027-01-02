@@ -62,19 +62,6 @@
                 <option value="always">Always</option>
             </select>
         </FormField>
-        <FormField id="theme" label="Theme">
-            <select
-                id="theme"
-                bind:value={settings.theme}
-                onchange={() => save('theme')}
-                class="form-control w-full"
-            >
-                <option value="ocean">Ocean</option>
-                <option value="game_boy">Game Boy</option>
-                <option value="matrix">Matrix</option>
-                <option value="amber">Amber</option>
-            </select>
-        </FormField>
         <CheckboxField
             id="auto_flip"
             label="Change pages automatically"

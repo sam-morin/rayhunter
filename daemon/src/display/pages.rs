@@ -2,6 +2,7 @@
 //! and an alert. Drawing is separate from collecting the data, so that pages
 //! can be previewed on a computer (see the `write_previews` test).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::network::VpnInfo;
@@ -24,17 +25,20 @@ use crate::battery::{BatteryState, LOW_BATTERY_LEVEL};
 use crate::display::DisplayState;
 use crate::display::collection::SeenTower;
 use crate::display::journal::{Dropout, Today};
+use crate::display::layout::ScreenLayout;
 use crate::display::live::Disk;
 use crate::display::places::{Mode, Place};
 use crate::display::score::Score;
 use crate::display::settings::{ScreenSettings, Theme};
 
 mod extra;
+mod own;
 pub use extra::{
     GUEST_CHOICES, RESTART_HELD, SETTINGS_ROWS, render_guest_menu, render_marked, render_mode_set,
     render_modes, render_new_tower, render_restart, render_settings, render_stealth_hint,
     render_unusual_tower, render_vpn_menu, vpn_choices,
 };
+pub use own::{Area, render_own};
 
 pub const SIZE: u32 = 128;
 const W: i32 = SIZE as i32;
@@ -59,6 +63,7 @@ const RED: Rgb888 = rgb(0xff3b3b);
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
 pub enum Page {
     Home,
     Score,
@@ -77,9 +82,12 @@ pub enum Page {
     Guest,
     Qr,
     Settings,
+    /// One that the user made, with its ID
+    Own(u8),
 }
 
 impl Page {
+    /// Those that are always there
     pub const ALL: [Page; 17] = [
         Page::Home,
         Page::Score,
@@ -100,28 +108,25 @@ impl Page {
         Page::Settings,
     ];
 
-    pub fn next(self) -> Page {
-        let i = Self::ALL.iter().position(|p| *p == self).unwrap_or(0);
-        Self::ALL[(i + 1) % Self::ALL.len()]
-    }
-
-    /// The next one of those that are worth showing without being asked to
-    pub fn next_automatic(self) -> Page {
-        let next = self.next();
-        match next {
+    /// Whether it's worth showing without being asked to
+    pub fn flips_by_default(self) -> bool {
+        !matches!(
+            self,
             Page::Hunt
-            | Page::Storage
-            | Page::Network
-            | Page::Vpn
-            | Page::Guest
-            | Page::Qr
-            | Page::Settings => next.next_automatic(),
-            _ => next,
-        }
+                | Page::Storage
+                | Page::Network
+                | Page::Vpn
+                | Page::Guest
+                | Page::Qr
+                | Page::Settings
+        )
     }
 
-    pub fn is_animated(self) -> bool {
-        matches!(self, Page::Home | Page::Radar | Page::Hunt)
+    pub fn is_animated(self, layout: &ScreenLayout) -> bool {
+        match self {
+            Page::Own(id) => layout.own_page(id).is_some_and(|page| page.is_animated()),
+            _ => matches!(self, Page::Home | Page::Radar | Page::Hunt),
+        }
     }
 }
 
@@ -191,6 +196,7 @@ pub struct ScreenData {
     /// Of the web page
     pub port: u16,
     pub settings: ScreenSettings,
+    pub layout: Arc<ScreenLayout>,
     pub storage: Option<Storage>,
     pub today: Today,
     /// Latest first
@@ -217,6 +223,12 @@ pub struct ScreenData {
 }
 
 impl ScreenData {
+    /// The page that shows even if it's hidden: without the hotspot, its menu may
+    /// be the only way to turn that on again.
+    fn needed_page(&self) -> Option<Page> {
+        (!self.is_hotspot_on).then_some(Page::Guest)
+    }
+
     fn good(&self) -> Rgb888 {
         if self.colorblind_mode { BLUE } else { GREEN }
     }
@@ -480,24 +492,25 @@ impl Canvas {
         }
     }
 
-    /// All of them must fit next to each other
-    const DOT_STEP: i32 = 7;
-    const DOTS_WIDTH: i32 = Page::ALL.len() as i32 * Self::DOT_STEP - 3;
-
     /// Shows which page this is.
-    fn dots(&mut self, page: Page) {
-        for (i, p) in Page::ALL.into_iter().enumerate() {
+    fn dots(&mut self, page: Page, data: &ScreenData) {
+        let pages = data.layout.shown(data.needed_page());
+        // all of them must fit next to each other
+        let step = ((W - 4) / pages.len().max(1) as i32).min(7);
+        let size = (step - 3).max(2);
+        let left = W / 2 - (pages.len() as i32 * step - 3) / 2;
+        for (i, p) in pages.into_iter().enumerate() {
             let color = if p == page { TEXT } else { GRID };
-            let left = W / 2 - Self::DOTS_WIDTH / 2;
-            let at = Point::new(left + i as i32 * Self::DOT_STEP, W - 5);
-            let Ok(()) = Circle::new(at, 4)
+            let at = Point::new(left + i as i32 * step, W - 5);
+            let Ok(()) = Circle::new(at, size as u32)
                 .into_styled(PrimitiveStyle::with_fill(color))
                 .draw(self);
         }
     }
 
     /// Swaps the colors for shades of one.
-    fn themed(mut self, theme: Theme) -> Self {
+    fn themed(mut self, settings: &ScreenSettings) -> Self {
+        let theme = settings.theme;
         const GAME_BOY: [(u8, u8, u8); 4] = [
             (0x9b, 0xbc, 0x0f),
             (0x7a, 0xa0, 0x1c),
@@ -523,6 +536,14 @@ impl Canvas {
                 }
                 Theme::Matrix => (shade(0x30), shade(0xff), shade(0x50)),
                 Theme::Amber => (shade(0xff), shade(0xb0), shade(0x10)),
+                Theme::Own => {
+                    let mix = |shift: u32| {
+                        let (from, to) = (settings.dark.0 >> shift, settings.light.0 >> shift);
+                        let (from, to) = (from as i32 & 255, to as i32 & 255);
+                        (from + (to - from) * light as i32 / 255) as u8
+                    };
+                    (mix(16), mix(8), mix(0))
+                }
             };
         }
         self
@@ -608,19 +629,24 @@ pub fn render(page: Page, data: &ScreenData, frame: u32) -> Canvas {
         Page::Vpn => extra::vpn(&mut canvas, data),
         Page::Guest => {
             extra::guest(&mut canvas, data);
-            canvas.dots(page);
+            canvas.dots(page, data);
             return canvas;
         }
         Page::Qr => {
             extra::qr(&mut canvas, data);
-            canvas.dots(page);
+            canvas.dots(page, data);
             // scanning needs the contrast
             return canvas;
         }
         Page::Settings => return render_settings(data, None),
+        Page::Own(id) => {
+            if let Some(own) = data.layout.own_page(id) {
+                return render_own(own, data, frame).0;
+            }
+        }
     }
-    canvas.dots(page);
-    canvas.themed(data.settings.theme)
+    canvas.dots(page, data);
+    canvas.themed(&data.settings)
 }
 
 fn home(canvas: &mut Canvas, data: &ScreenData, frame: u32) {
@@ -854,7 +880,7 @@ pub fn save_preview(name: &str, canvas: &Canvas) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::display::score::{Reason, Sign};
     use crate::network::guest::GuestState;
@@ -875,7 +901,7 @@ mod tests {
         }
     }
 
-    fn sample() -> ScreenData {
+    pub(in crate::display) fn sample() -> ScreenData {
         let signal = (0..=60)
             .map(|i| {
                 let t = i as f32;
@@ -950,6 +976,7 @@ mod tests {
             },
             port: 8080,
             settings: ScreenSettings::default(),
+            layout: Default::default(),
             storage: Some(Storage {
                 disk: Disk {
                     total: 215 << 20,
@@ -1058,7 +1085,7 @@ mod tests {
         }
     }
 
-    fn empty() -> ScreenData {
+    pub(super) fn empty() -> ScreenData {
         ScreenData {
             battery: None,
             tower: None,
@@ -1117,15 +1144,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn test_pages_cycle() {
-        let mut page = Page::Home;
-        for _ in Page::ALL {
-            page = page.next();
-        }
-        assert_eq!(page, Page::Home);
     }
 
     #[test]
@@ -1230,6 +1248,7 @@ mod tests {
             ("gameboy", Theme::GameBoy),
             ("matrix", Theme::Matrix),
             ("amber", Theme::Amber),
+            ("own", Theme::Own),
         ] {
             let mut data = sample();
             data.settings.theme = theme;

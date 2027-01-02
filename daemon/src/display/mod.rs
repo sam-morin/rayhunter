@@ -9,6 +9,8 @@ pub mod encounters;
 mod generic_framebuffer;
 pub mod identify;
 pub mod journal;
+pub mod layout;
+pub mod layout_api;
 pub mod live;
 mod pages;
 pub mod places;

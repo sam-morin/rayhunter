@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use log::warn;
 use serde::{Deserialize, Serialize};
 
+use crate::display::layout::{Color, LayoutStore};
 use crate::display::pages::Page;
 
 /// How long the screen stays on after a button press
@@ -62,6 +63,8 @@ pub enum Theme {
     GameBoy,
     Matrix,
     Amber,
+    /// Shades between two colors of the user
+    Own,
 }
 
 impl Theme {
@@ -71,6 +74,7 @@ impl Theme {
             Theme::GameBoy => "game boy",
             Theme::Matrix => "matrix",
             Theme::Amber => "amber",
+            Theme::Own => "my own",
         }
     }
 
@@ -79,7 +83,8 @@ impl Theme {
             Theme::Ocean => Theme::GameBoy,
             Theme::GameBoy => Theme::Matrix,
             Theme::Matrix => Theme::Amber,
-            Theme::Amber => Theme::Ocean,
+            Theme::Amber => Theme::Own,
+            Theme::Own => Theme::Ocean,
         }
     }
 }
@@ -135,6 +140,11 @@ pub struct ScreenSettings {
     /// Change pages without a button press
     pub auto_flip: bool,
     pub theme: Theme,
+    /// The colors of the user's own theme, from the background to bright text
+    #[cfg_attr(feature = "apidocs", schema(value_type = String))]
+    pub dark: Color,
+    #[cfg_attr(feature = "apidocs", schema(value_type = String))]
+    pub light: Color,
     /// Show a pop-up for towers that were never seen before
     pub new_tower_popup: bool,
     /// Tell when a tower shows up that was never seen at this place
@@ -150,6 +160,8 @@ impl Default for ScreenSettings {
             stay_on: StayOn::default(),
             auto_flip: true,
             theme: Theme::default(),
+            dark: Color(0x1a0b2e),
+            light: Color(0xff9de2),
             new_tower_popup: true,
             unusual_tower_alert: true,
             night_mode: NightMode::default(),
@@ -162,6 +174,7 @@ impl Default for ScreenSettings {
 pub struct SettingsStore {
     path: PathBuf,
     settings: Arc<Mutex<ScreenSettings>>,
+    pub layout: LayoutStore,
 }
 
 impl SettingsStore {
@@ -174,6 +187,7 @@ impl SettingsStore {
             Err(_) => ScreenSettings::default(),
         };
         SettingsStore {
+            layout: LayoutStore::load(path.with_file_name("screen-layout.json")),
             path,
             settings: Arc::new(Mutex::new(settings)),
         }

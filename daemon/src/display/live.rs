@@ -19,6 +19,7 @@ use crate::display::collection::Collection;
 use crate::display::coverage::Coverage;
 use crate::display::encounters::{CellKey, Clue, Encounters, Whereabouts};
 use crate::display::journal::{Journal, Mark};
+use crate::display::layout::ScreenLayout;
 use crate::display::pages::{GRAPH_SPAN, Neighbor, ScreenData, Storage, Tower, Warning};
 use crate::display::places::{Mode, Places};
 use crate::display::score::{Sign, Signs};
@@ -96,6 +97,7 @@ pub struct Surroundings {
     pub is_hotspot_on: bool,
     pub port: u16,
     pub settings: ScreenSettings,
+    pub layout: Arc<ScreenLayout>,
     pub colorblind_mode: bool,
     /// Whether a phone may send its location
     pub uses_location: bool,
@@ -496,6 +498,7 @@ impl LiveData {
             is_hotspot_on: surroundings.is_hotspot_on,
             port: surroundings.port,
             settings: surroundings.settings,
+            layout: surroundings.layout,
             storage: surroundings.disk.map(|disk| Storage {
                 disk,
                 recordings: self.recordings,
