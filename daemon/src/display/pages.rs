@@ -31,9 +31,9 @@ use crate::display::settings::{ScreenSettings, Theme};
 
 mod extra;
 pub use extra::{
-    GUEST_CHOICES, SETTINGS_ROWS, render_guest_menu, render_marked, render_mode_set, render_modes,
-    render_new_tower, render_settings, render_stealth_hint, render_unusual_tower, render_vpn_menu,
-    vpn_choices,
+    GUEST_CHOICES, RESTART_HELD, SETTINGS_ROWS, render_guest_menu, render_marked, render_mode_set,
+    render_modes, render_new_tower, render_restart, render_settings, render_stealth_hint,
+    render_unusual_tower, render_vpn_menu, vpn_choices,
 };
 
 pub const SIZE: u32 = 128;
@@ -1158,6 +1158,10 @@ mod tests {
         save("signal", render(Page::Signal, &sample(), 0));
         save("warnings", render(Page::Warnings, &alarmed(), 0));
         save("hint", render_menu_hint());
+        for left in [2.9, 1.7, 0.4, 0.0] {
+            let name = format!("restart-{left}");
+            save(&name, render_restart(Duration::from_secs_f32(left)));
+        }
         save("score", render(Page::Score, &alarmed(), 0));
         save("score-calm", render(Page::Score, &sample(), 0));
         save("place", render(Page::Place, &sample(), 0));

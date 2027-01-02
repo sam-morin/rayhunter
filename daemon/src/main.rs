@@ -329,6 +329,7 @@ async fn run_with_config(
     // reason (e.g. diag device init failure), so all spawned tasks get
     // signaled to stop.
     let _shutdown_guard = shutdown_token.clone().drop_guard();
+    let wants_reboot = Arc::new(tokio::sync::Notify::new());
 
     let notification_service = NotificationService::new(config.ntfy_url.clone());
     let update_status_lock = Arc::new(RwLock::new(UpdateStatus::default()));
@@ -430,6 +431,7 @@ async fn run_with_config(
                     wifi: wifi_status.clone(),
                     settings: screen_settings.clone(),
                     network: network.clone(),
+                    wants_reboot: wants_reboot.clone(),
                 },
             ),
             None => update_ui(&task_tracker, &config, shutdown_token.clone(), ui_update_rx),
@@ -541,6 +543,12 @@ async fn run_with_config(
         update_status_lock: update_status_lock.clone(),
     });
     run_place_scan_worker(&task_tracker, state.clone(), shutdown_token.clone());
+    diagnostics::run_reboot_worker(
+        &task_tracker,
+        state.clone(),
+        wants_reboot,
+        shutdown_token.clone(),
+    );
     run_server(&task_tracker, state, shutdown_token.clone()).await;
 
     task_tracker.close();

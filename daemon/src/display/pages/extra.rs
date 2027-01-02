@@ -741,6 +741,29 @@ pub fn render_mode_set(data: &ScreenData) -> Canvas {
     canvas.themed(data.settings.theme)
 }
 
+/// How long both buttons must be held to restart the device
+pub const RESTART_HELD: Duration = Duration::from_secs(3);
+
+/// Counts down while both buttons are held.
+pub fn render_restart(left: Duration) -> Canvas {
+    let mut canvas = Canvas::new(BACKGROUND);
+    if left.is_zero() {
+        canvas.text_center("Restarting", 44, &FONT_10X20, ORANGE);
+        canvas.text_center("back in a minute", 70, &FONT_6X10, DIM);
+        return canvas;
+    }
+    canvas.text_center("Restart in", 18, &FONT_10X20, TEXT);
+    let seconds = left.as_secs_f32().ceil();
+    canvas.text_center(&seconds.to_string(), 46, &FONT_10X20, ORANGE);
+    let held = 1.0 - left.as_secs_f32() / RESTART_HELD.as_secs_f32();
+    let width = W - 24;
+    canvas.rect(12, 76, width, 8, PANEL);
+    canvas.rect(12, 76, (width as f32 * held) as i32, 8, ORANGE);
+    canvas.text_center("keep holding both", 94, &FONT_6X10, DIM);
+    canvas.text_center("or let go to cancel", 106, &FONT_6X10, DIM);
+    canvas
+}
+
 /// Celebrates a tower that was never seen before.
 pub fn render_new_tower(data: &ScreenData, frame: u32) -> Canvas {
     let mut canvas = Canvas::new(rgb(0x0a2440));

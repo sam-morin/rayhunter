@@ -14,6 +14,9 @@ use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::process::Command;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::diag::DiagDeviceCtrlMessage;
 use crate::server::ServerState;
@@ -323,8 +326,6 @@ pub async fn reboot(
     State(state): State<Arc<ServerState>>,
     Json(request): Json<RebootRequest>,
 ) -> Result<(StatusCode, String), (StatusCode, String)> {
-    static IS_REBOOTING: AtomicBool = AtomicBool::new(false);
-
     let refuse = |status, text: &str| Err((status, text.to_string()));
     if state.config.debug_mode {
         return refuse(StatusCode::FORBIDDEN, "server is in debug mode");
@@ -332,10 +333,42 @@ pub async fn reboot(
     if !request.confirm {
         return refuse(StatusCode::BAD_REQUEST, "it isn't confirmed");
     }
-    if IS_REBOOTING.swap(true, Ordering::Relaxed) {
+    if !start_reboot(state) {
         return refuse(StatusCode::CONFLICT, "it's already rebooting");
     }
     info!("rebooting, as the web page asked for");
+    Ok((StatusCode::ACCEPTED, "rebooting".to_string()))
+}
+
+/// Restarts the device whenever someone holds its buttons for that.
+pub fn run_reboot_worker(
+    task_tracker: &TaskTracker,
+    state: Arc<ServerState>,
+    wants_reboot: Arc<Notify>,
+    shutdown_token: CancellationToken,
+) {
+    task_tracker.spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown_token.cancelled() => break,
+                _ = wants_reboot.notified() => {
+                    if state.config.debug_mode {
+                        warn!("not rebooting, as it's in debug mode");
+                    } else if start_reboot(state.clone()) {
+                        info!("rebooting, as both buttons were held");
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Returns false if that's already going on.
+fn start_reboot(state: Arc<ServerState>) -> bool {
+    static IS_REBOOTING: AtomicBool = AtomicBool::new(false);
+    if IS_REBOOTING.swap(true, Ordering::Relaxed) {
+        return false;
+    }
     tokio::spawn(async move {
         // the web page gets its answer first
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -349,7 +382,7 @@ pub async fn reboot(
             IS_REBOOTING.store(false, Ordering::Relaxed);
         }
     });
-    Ok((StatusCode::ACCEPTED, "rebooting".to_string()))
+    true
 }
 
 /// Returns whether there was one. It doesn't keep the device from restarting.

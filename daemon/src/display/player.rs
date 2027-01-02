@@ -8,8 +8,8 @@ use crate::network::NetworkControl;
 use chrono::Timelike;
 use log::{info, warn};
 use rayhunter::analysis::analyzer::EventType;
-use tokio::sync::RwLock;
 use tokio::sync::mpsc::Receiver;
+use tokio::sync::{Notify, RwLock};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -23,9 +23,10 @@ use crate::display::collection;
 use crate::display::generic_framebuffer::GenericFramebuffer;
 use crate::display::live::{Disk, SharedLiveData, Surroundings};
 use crate::display::pages::{
-    GUEST_CHOICES, Page, SETTINGS_ROWS, SIZE, Warning, render, render_alert, render_guest_menu,
-    render_marked, render_menu_hint, render_mode_set, render_modes, render_new_tower,
-    render_settings, render_stealth_hint, render_unusual_tower, render_vpn_menu, vpn_choices,
+    GUEST_CHOICES, Page, RESTART_HELD, SETTINGS_ROWS, SIZE, Warning, render, render_alert,
+    render_guest_menu, render_marked, render_menu_hint, render_mode_set, render_modes,
+    render_new_tower, render_restart, render_settings, render_stealth_hint, render_unusual_tower,
+    render_vpn_menu, vpn_choices,
 };
 use crate::display::settings::{ScreenSettings, SettingsStore, StayOn};
 use crate::display::stock_screen::StockScreen;
@@ -53,6 +54,8 @@ const MODE_SETS_AFTER: Duration = Duration::from_secs(3);
 const VPN_MENU_FOR: Duration = Duration::from_secs(10);
 const MODE_SET_FOR: Duration = Duration::from_secs(2);
 const MARKED_FOR: Duration = Duration::from_secs(3);
+/// In case that restarting fails
+const RESTARTS_WITHIN: Duration = Duration::from_secs(40);
 const POWER_HELD: Duration = Duration::from_secs(1);
 const SAME_POWER_PRESS: Duration = Duration::from_millis(200);
 /// This many quick taps of Menu end the stealth mode
@@ -81,12 +84,20 @@ enum View {
     Vpn(usize),
     /// The menu of the guest Wi-Fi, with the number of the chosen row
     Guest(usize),
+    /// Both buttons are held, for this much longer until the device restarts
+    Restart(Duration),
     /// Tells how to end the stealth mode
     StealthHint,
     /// Tells how to use the device's own menu, which shows once it's used
     MenuHint,
     /// Leaves the screen to the device's own software
     Aside,
+}
+
+#[derive(Default)]
+struct Held {
+    menu: Option<Instant>,
+    power: Option<Instant>,
 }
 
 struct Player {
@@ -98,6 +109,13 @@ struct Player {
     menu_down_at: Option<Instant>,
     power_down_at: Option<Instant>,
     power_used_at: Option<Instant>,
+    /// Which buttons are down and since when, whatever else is going on
+    held: Held,
+    /// Since when both are down
+    both_held_at: Option<Instant>,
+    restarting_at: Option<Instant>,
+    /// Whether to restart the device
+    wants_restart: bool,
     settings: ScreenSettings,
     /// Whether `settings` must be saved
     settings_changed: bool,
@@ -150,6 +168,10 @@ impl Player {
             menu_down_at: None,
             power_down_at: None,
             power_used_at: None,
+            held: Held::default(),
+            both_held_at: None,
+            restarting_at: None,
+            wants_restart: false,
             settings: ScreenSettings::default(),
             settings_changed: false,
             chosen_setting: None,
@@ -213,7 +235,61 @@ impl Player {
         self.chosen_vpn = None;
     }
 
+    /// Notices both buttons being held. Returns whether the event was about that.
+    fn pressed_both(&mut self, event: KeyEvent, now: Instant) -> bool {
+        if self.restarting_at.is_some() {
+            return true;
+        }
+        let button = match event.key {
+            Key::Power => &mut self.held.power,
+            Key::Menu { .. } => &mut self.held.menu,
+        };
+        let held_since = *button;
+        if event.down {
+            button.get_or_insert(now);
+        } else {
+            *button = None;
+        }
+        if self.both_held_at.is_some() {
+            if event.down {
+                return true;
+            }
+            self.both_held_at = None;
+            let power_since = match event.key {
+                Key::Power => held_since,
+                Key::Menu { .. } => self.held.power,
+            };
+            // letting go of the other one doesn't count as a press
+            self.power_used_at = Some(now);
+            // the device asks whether to turn it off
+            if power_since.is_some_and(|at| now.duration_since(at) >= POWER_HELD)
+                && !self.settings.stealth
+            {
+                self.step_aside(now, false);
+            }
+            return true;
+        }
+        if self.held.menu.is_none() || self.held.power.is_none() {
+            return false;
+        }
+        self.both_held_at = Some(now);
+        self.menu_down_at = None;
+        self.power_down_at = None;
+        self.secret_taps.clear();
+        self.chosen_mode = None;
+        self.chosen_vpn = None;
+        self.chosen_guest = None;
+        self.chosen_setting = None;
+        if !self.settings.stealth {
+            self.wake(now);
+        }
+        true
+    }
+
     fn pressed(&mut self, event: KeyEvent, now: Instant) {
+        if self.pressed_both(event, now) {
+            return;
+        }
         if self.settings.stealth {
             self.pressed_in_stealth(event, now);
             return;
@@ -424,6 +500,22 @@ impl Player {
     }
 
     fn view(&mut self, now: Instant) -> View {
+        if let Some(at) = self.restarting_at {
+            if now.duration_since(at) < RESTARTS_WITHIN {
+                return View::Restart(Duration::ZERO);
+            }
+            self.restarting_at = None;
+        }
+        if let Some(at) = self.both_held_at {
+            let left = RESTART_HELD.saturating_sub(now.duration_since(at));
+            if left.is_zero() {
+                self.both_held_at = None;
+                self.held = Held::default();
+                self.restarting_at = Some(now);
+                self.wants_restart = true;
+            }
+            return View::Restart(left);
+        }
         if let Some(until) = self.stealth_hint_until {
             if now < until {
                 return View::StealthHint;
@@ -647,6 +739,8 @@ pub struct PageSources {
     pub wifi: Arc<RwLock<WifiStatus>>,
     pub settings: SettingsStore,
     pub network: Option<Arc<NetworkControl>>,
+    /// Tells when to restart the device
+    pub wants_reboot: Arc<Notify>,
 }
 
 pub fn run_pages(
@@ -673,6 +767,7 @@ pub fn run_pages(
         wifi,
         settings,
         network,
+        wants_reboot,
     } = sources;
     task_tracker.spawn(async move {
         let mut state = DisplayState::Paused;
@@ -737,6 +832,9 @@ pub fn run_pages(
 
             let view = player.view(now);
             stock_screen.set_hidden(view != View::Aside).await;
+            if std::mem::take(&mut player.wants_restart) {
+                wants_reboot.notify_one();
+            }
             if std::mem::take(&mut player.wants_mark) {
                 let mark = live.lock().mark(now);
                 info!("bookmarked {mark:?}");
@@ -805,6 +903,7 @@ pub fn run_pages(
                     View::ModeSet => render_mode_set(&data),
                     View::Vpn(row) => render_vpn_menu(&data, row),
                     View::Guest(row) => render_guest_menu(&data, row),
+                    View::Restart(left) => render_restart(left),
                     View::StealthHint => render_stealth_hint(),
                     View::MenuHint => render_menu_hint(),
                     View::Alert(event_type) => {
@@ -848,7 +947,10 @@ pub fn run_pages(
             } else {
                 SLOW_FRAME
             };
-            if player.menu_down_at.is_some() || player.power_down_at.is_some() {
+            if player.menu_down_at.is_some()
+                || player.power_down_at.is_some()
+                || player.both_held_at.is_some()
+            {
                 delay = delay.min(Duration::from_millis(100));
             }
             tokio::select! {
@@ -870,7 +972,10 @@ pub fn run_pages(
                 _ = tokio::time::sleep(delay) => {}
             }
         }
-        stock_screen.set_hidden(false).await;
+        // it may ask whether to turn the device off, which is no longer a question
+        if player.restarting_at.is_none() {
+            stock_screen.set_hidden(false).await;
+        }
         if !player.settings.auto_flip {
             page_store.save(player.page).await;
         }
@@ -957,6 +1062,62 @@ mod tests {
         assert_eq!(test.wait(15_000), View::Aside);
         assert_eq!(test.wait(10_000), View::Page(Page::Home));
         assert!(test.player.wants_grab());
+    }
+
+    #[test]
+    fn test_holding_both_buttons_restarts() {
+        let down = |key| KeyEvent { key, down: true };
+        let up = |key| KeyEvent { key, down: false };
+        // also in stealth mode, where Menu isn't ours alone
+        for stealth in [false, true] {
+            let mut test = Test::new();
+            let before = test.wait(1);
+            test.player.settings.auto_flip = false;
+            test.player.settings.stealth = stealth;
+            let before = if stealth { View::Aside } else { before };
+            test.player.is_on = stealth;
+            test.player.pressed(down(MENU), test.now);
+            test.wait(100);
+            test.player.pressed(down(Key::Power), test.now);
+            // letting go early changes nothing
+            assert_eq!(test.wait(500), View::Restart(Duration::from_millis(2500)));
+            assert!(test.player.is_on);
+            test.player.pressed(up(Key::Power), test.now);
+            assert_eq!(test.wait(50), before);
+            // the second power button reports the same press
+            test.player.pressed(down(Key::Power), test.now);
+            test.player.pressed(up(Key::Power), test.now);
+            test.player.pressed(up(MENU), test.now);
+            assert_eq!(test.wait(1_000), before);
+            assert!(test.player.is_on && !test.player.wants_restart);
+
+            test.player.pressed(down(Key::Power), test.now);
+            test.wait(200);
+            test.player.pressed(down(MENU), test.now);
+            assert!(matches!(test.wait(2_900), View::Restart(left) if !left.is_zero()));
+            assert!(!test.player.wants_restart);
+            assert_eq!(test.wait(100), View::Restart(Duration::ZERO));
+            assert!(std::mem::take(&mut test.player.wants_restart));
+            test.player.pressed(up(Key::Power), test.now);
+            test.player.pressed(up(MENU), test.now);
+            assert_eq!(test.wait(10_000), View::Restart(Duration::ZERO));
+            assert!(!test.player.wants_restart);
+            // it didn't work
+            assert_eq!(test.wait(40_000), before);
+        }
+    }
+
+    #[test]
+    fn test_letting_go_shows_the_question_of_the_device() {
+        let mut test = Test::new();
+        for key in [MENU, Key::Power] {
+            test.player.pressed(KeyEvent { key, down: true }, test.now);
+        }
+        assert!(matches!(test.wait(1_500), View::Restart(_)));
+        let key = Key::Power;
+        test.player.pressed(KeyEvent { key, down: false }, test.now);
+        assert_eq!(test.wait(1), View::Aside);
+        assert!(!test.player.wants_restart);
     }
 
     #[test]
