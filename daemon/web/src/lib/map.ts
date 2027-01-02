@@ -10,10 +10,23 @@ export interface TrailPoint {
     site: number | null;
 }
 
+/** A square of about 100 m, with what was measured there on every visit */
+export interface CoverageCell {
+    /** Its middle */
+    lat: number;
+    lon: number;
+    /** The average, in dBm */
+    rsrp: number;
+    worst: number;
+    best: number;
+    count: number;
+}
+
 /** What `/api/map` returns, see daemon/src/display/web.rs */
 export interface MapData {
     /** Oldest first */
     points: TrailPoint[];
+    coverage: CoverageCell[];
     here: [number, number] | null;
     places: { name: string; lat: number; lon: number }[];
 }
@@ -181,4 +194,84 @@ export function scale_bar(view: View, max_px: number): { meters: number; px: num
     const power = 10 ** Math.floor(Math.log10(most));
     const meters = [5, 2, 1].map((n) => n * power).find((n) => n <= most) ?? power;
     return { meters, px: meters / meters_per_px };
+}
+
+export const CELL_METERS = 100;
+/** Pixels of the map for each pixel of the heatmap, which is blurry anyway */
+export const HEAT_STEP = 4;
+const MIN_HEAT_RADIUS = 14;
+
+export function meters_to_px(view: View, meters: number): number {
+    return (meters / scale_bar(view, 100).meters) * scale_bar(view, 100).px;
+}
+
+/** How far around its middle a cell colors the map */
+export function heat_radius(view: View): number {
+    return Math.max(MIN_HEAT_RADIUS, meters_to_px(view, CELL_METERS) * 1.3);
+}
+
+export interface Heat {
+    columns: number;
+    rows: number;
+    /** The signal at each pixel, which only means something where there's weight */
+    rsrp: Float32Array;
+    /** 0 where nothing was measured, up to 1 */
+    weight: Float32Array;
+}
+
+/**
+ * Spreads the signal of each spot around it. Where spots overlap, it's their
+ * average: many visits to a place don't make its signal look stronger.
+ */
+export function heat(
+    spots: { x: number; y: number; rsrp: number }[],
+    width: number,
+    height: number,
+    radius: number
+): Heat {
+    const columns = Math.ceil(width / HEAT_STEP);
+    const rows = Math.ceil(height / HEAT_STEP);
+    const rsrp = new Float32Array(columns * rows);
+    const weight = new Float32Array(columns * rows);
+    const reach = radius / HEAT_STEP;
+    for (const spot of spots) {
+        const [x, y] = [spot.x / HEAT_STEP - 0.5, spot.y / HEAT_STEP - 0.5];
+        const last_row = Math.min(rows - 1, Math.floor(y + reach));
+        const last_column = Math.min(columns - 1, Math.floor(x + reach));
+        for (let row = Math.max(0, Math.ceil(y - reach)); row <= last_row; row++) {
+            for (let column = Math.max(0, Math.ceil(x - reach)); column <= last_column; column++) {
+                const distance = ((column - x) ** 2 + (row - y) ** 2) / reach ** 2;
+                if (distance >= 1) continue;
+                const share = (1 - distance) ** 2;
+                rsrp[row * columns + column] += share * spot.rsrp;
+                weight[row * columns + column] += share;
+            }
+        }
+    }
+    for (let i = 0; i < weight.length; i++) {
+        if (weight[i] > 0) rsrp[i] /= weight[i];
+        weight[i] = Math.min(1, weight[i] * 2);
+    }
+    return { columns, rows, rsrp, weight };
+}
+
+/** From weak to strong, in dBm. In the middle it's neither. */
+export const HEAT_COLORS: [number, [number, number, number]][] = [
+    [-120, [165, 15, 30]],
+    [-110, [224, 76, 50]],
+    [-102, [246, 178, 107]],
+    [-95, [240, 236, 220]],
+    [-88, [122, 190, 222]],
+    [-80, [33, 113, 181]],
+    [-70, [8, 48, 120]],
+];
+
+export function heat_color(rsrp: number): [number, number, number] {
+    const next = HEAT_COLORS.findIndex(([at]) => rsrp <= at);
+    if (next === 0) return HEAT_COLORS[0][1];
+    if (next === -1) return HEAT_COLORS[HEAT_COLORS.length - 1][1];
+    const [[low, from], [high, to]] = [HEAT_COLORS[next - 1], HEAT_COLORS[next]];
+    const part = (rsrp - low) / (high - low);
+    const mix = (i: number) => Math.round(from[i] + (to[i] - from[i]) * part);
+    return [mix(0), mix(1), mix(2)];
 }

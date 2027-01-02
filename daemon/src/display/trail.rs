@@ -14,7 +14,7 @@ const MAX_POINTS: usize = 3000;
 /// Closer points at the same tower say nothing new
 const MIN_DISTANCE_M: f64 = 25.0;
 /// The whole file is written each time, so not too often
-const SAVE_EVERY: Duration = Duration::from_secs(5 * 60);
+pub const SAVE_EVERY: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
@@ -63,7 +63,8 @@ impl Trail {
         }
     }
 
-    pub fn add(&mut self, mut point: TrailPoint) {
+    /// Returns whether the point says something new.
+    pub fn add(&mut self, mut point: TrailPoint) -> bool {
         // about a metre, and it keeps the file small
         point.lat = (point.lat * 1e5).round() / 1e5;
         point.lon = (point.lon * 1e5).round() / 1e5;
@@ -73,13 +74,20 @@ impl Trail {
             .back()
             .is_some_and(|last| last.is_same_spot(&point))
         {
-            return;
+            return false;
         }
         if self.points.len() >= MAX_POINTS {
             self.points.pop_front();
         }
         self.points.push_back(point);
         self.changed = true;
+        true
+    }
+
+    pub fn forget_without_signal(&mut self) {
+        let before = self.points.len();
+        self.points.retain(|point| point.rsrp.is_some());
+        self.changed |= self.points.len() != before;
     }
 
     /// Oldest first
@@ -94,12 +102,12 @@ impl Trail {
     }
 
     /// What to save, if it's time to
-    pub fn unsaved(&mut self, now: Instant) -> Option<(PathBuf, Vec<u8>)> {
+    pub fn unsaved(&mut self, now: Instant, is_last: bool) -> Option<(PathBuf, Vec<u8>)> {
         let path = self.path.clone()?;
         let is_recent = self
             .saved_at
             .is_some_and(|at| now.duration_since(at) < SAVE_EVERY);
-        if !self.changed || is_recent {
+        if !self.changed || (is_recent && !is_last) {
             return None;
         }
         self.changed = false;
@@ -153,17 +161,19 @@ mod tests {
         let path = dir.path().join("trail.json");
         let now = Instant::now();
         let mut trail = Trail::load(path.clone());
-        assert!(trail.unsaved(now).is_none());
+        assert!(trail.unsaved(now, false).is_none());
         trail.add(point(40.0, Some(1)));
-        let (path, json) = trail.unsaved(now).unwrap();
+        let (path, json) = trail.unsaved(now, false).unwrap();
         std::fs::write(&path, json).unwrap();
         assert_eq!(Trail::load(path).points, trail.points);
         trail.add(point(41.0, Some(1)));
-        assert!(trail.unsaved(now).is_none());
-        assert!(trail.unsaved(now + SAVE_EVERY).is_some());
+        assert!(trail.unsaved(now, false).is_none());
+        assert!(trail.unsaved(now + SAVE_EVERY, false).is_some());
+        trail.add(point(42.0, Some(1)));
+        assert!(trail.unsaved(now + SAVE_EVERY, true).is_some());
         // forgetting is saved right away
         trail.clear();
-        assert!(trail.unsaved(now + SAVE_EVERY).is_some());
+        assert!(trail.unsaved(now + SAVE_EVERY, false).is_some());
         assert!(trail.points().is_empty());
     }
 }

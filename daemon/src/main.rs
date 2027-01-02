@@ -32,6 +32,7 @@ use crate::cleanup::StorageLimits;
 use crate::config::{GpsMode, UiLevel, parse_args, parse_config};
 use crate::diag::run_diag_read_thread;
 use crate::display::collection::Collection;
+use crate::display::coverage::Coverage;
 use crate::display::encounters::Encounters;
 use crate::display::journal::Journal;
 use crate::display::live::SharedLiveData;
@@ -370,12 +371,15 @@ async fn run_with_config(
         let live = (config.ui_level == UiLevel::Pages
             && matches!(config.device, Device::Orbic | Device::Moxee))
         .then(|| {
+            let mut trail = Trail::load(file("trail.json"));
+            let coverage = Coverage::load(file("coverage.json"), &mut trail);
             SharedLiveData::new(
                 Collection::load(file("towers.json")),
                 journal,
                 Places::load(file("places.json")),
                 Encounters::load(file("encounters.json")),
-                Trail::load(file("trail.json")),
+                trail,
+                coverage,
             )
         });
 
@@ -403,6 +407,12 @@ async fn run_with_config(
         );
         if let Some(live) = &live {
             display::identify::run_identify_worker(
+                &task_tracker,
+                live.clone(),
+                config.device.clone(),
+                shutdown_token.clone(),
+            );
+            display::ask_signal::run_ask_signal_worker(
                 &task_tracker,
                 live.clone(),
                 config.device.clone(),

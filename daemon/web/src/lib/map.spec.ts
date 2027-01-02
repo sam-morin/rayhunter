@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
     fit,
+    heat,
+    heat_color,
+    HEAT_COLORS,
+    HEAT_STEP,
     pan,
     point_at,
     project,
@@ -83,5 +87,27 @@ describe('map', () => {
         const { meters, px } = scale_bar({ lat: 40, lon: -75, zoom: 14 }, 100);
         expect(meters).toBe(500);
         expect(px).toBeLessThanOrEqual(100);
+    });
+
+    it('shows the average where spots overlap, and nothing far away', () => {
+        const at = (x: number, rsrp: number) => ({ x, y: 50, rsrp });
+        const { columns, rsrp, weight } = heat([at(40, -110), at(60, -90)], 200, 100, 30);
+        const read = (values: Float32Array, x: number) =>
+            values[Math.floor(50 / HEAT_STEP) * columns + Math.floor(x / HEAT_STEP)];
+        expect(read(rsrp, 20)).toBeCloseTo(-110);
+        expect(read(rsrp, 50)).toBeCloseTo(-100, 0);
+        expect(read(rsrp, 80)).toBeCloseTo(-90);
+        expect(read(weight, 150)).toBe(0);
+        // going there more often doesn't change it
+        const often = heat([at(40, -110), at(40, -110), at(40, -110)], 200, 100, 30);
+        expect(read(often.rsrp, 40)).toBeCloseTo(-110);
+        expect(read(often.weight, 40)).toBe(1);
+    });
+
+    it('has a color for every signal', () => {
+        expect(heat_color(-140)).toEqual(HEAT_COLORS[0][1]);
+        expect(heat_color(-40)).toEqual(HEAT_COLORS[HEAT_COLORS.length - 1][1]);
+        for (const [at, color] of HEAT_COLORS) expect(heat_color(at)).toEqual(color);
+        expect(heat_color(-91.5)).toEqual([181, 213, 221]);
     });
 });

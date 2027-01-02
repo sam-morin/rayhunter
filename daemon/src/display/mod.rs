@@ -1,8 +1,10 @@
 use rayhunter::analysis::analyzer::EventType;
 use serde::{Deserialize, Serialize};
 
+pub mod ask_signal;
 mod buttons;
 pub mod collection;
+pub mod coverage;
 pub mod encounters;
 mod generic_framebuffer;
 pub mod identify;

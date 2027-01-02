@@ -6,6 +6,7 @@ use rayhunter::analysis::analyzer::EventType;
 use serde::Serialize;
 
 use crate::display::DisplayState;
+use crate::display::coverage::CoverageCell;
 use crate::display::live::{LiveData, Surroundings};
 use crate::display::pages::{band, carrier};
 use crate::display::places::{LEARN_FOR, Mode, Place, Places};
@@ -159,6 +160,8 @@ impl From<&Place> for LivePlace {
 pub struct Map {
     /// Oldest first
     pub points: Vec<TrailPoint>,
+    /// The signal everywhere that it was measured, on all trips
+    pub coverage: Vec<CoverageCell>,
     /// Where the phone is, unless it's been a while
     pub here: Option<(f64, f64)>,
     /// Where the places that the user named are, if that's known
@@ -178,6 +181,7 @@ impl Map {
         let places = live.places.own_places().iter();
         Map {
             points: live.trail.points(),
+            coverage: live.coverage.cells(),
             here: live.places.location(now),
             places: places
                 .filter_map(|place| {

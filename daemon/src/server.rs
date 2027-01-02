@@ -581,7 +581,9 @@ pub async fn get_map(
 ))]
 pub async fn clear_map(State(state): State<Arc<ServerState>>) -> Result<(), (StatusCode, String)> {
     let live = state.live_data.as_ref().ok_or_else(no_pages)?;
-    live.lock().trail.clear();
+    let mut live = live.lock();
+    live.trail.clear();
+    live.coverage.clear();
     Ok(())
 }
 

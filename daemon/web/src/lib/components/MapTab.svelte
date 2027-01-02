@@ -7,6 +7,11 @@
         clear_map,
         fit,
         get_map,
+        heat,
+        heat_color,
+        heat_radius,
+        HEAT_COLORS,
+        HEAT_STEP,
         pan,
         point_at,
         project,
@@ -14,6 +19,7 @@
         tiles,
         tower_spots,
         zoom_at,
+        type CoverageCell,
         type MapData,
         type TowerSpot,
         type TrailPoint,
@@ -23,6 +29,12 @@
     let { uses_location }: { uses_location: boolean } = $props();
 
     const STREETS_KEY = 'rayhunter-map-streets';
+    const HEATMAP_KEY = 'rayhunter-map-heatmap';
+    /** With fewer, there isn't much of a heatmap to see */
+    const ENOUGH_CELLS = 100;
+    const heat_scale = `linear-gradient(to right, ${HEAT_COLORS.map(
+        ([at, color]) => `rgb(${color.join(' ')}) ${(at + 120) * 2}%`
+    ).join(', ')})`;
     /** Weakest first, from the edge of the map's color to the opposite */
     const SIGNAL = {
         dark: { Weak: '#1f6480', Fair: '#2f93b8', Good: '#5cc8ea', Great: '#c9f2ff' },
@@ -43,6 +55,7 @@
     let view = $state.raw<View | null>(null);
     let has_moved = false;
     let has_streets = $state(false);
+    let has_heatmap = $state(false);
     let is_dark = $state(false);
     let shows = $state({ towers: true, marks: true, encounters: true });
     let canvas: HTMLCanvasElement | undefined = $state();
@@ -50,6 +63,7 @@
 
     type Selected =
         | { kind: 'point'; point: TrailPoint }
+        | { kind: 'cell'; cell: CoverageCell }
         | { kind: 'towers'; towers: TowerSpot[] }
         | { kind: 'mark'; mark: Mark }
         | { kind: 'encounter'; encounter: Encounter };
@@ -68,6 +82,7 @@
     $effect(() => {
         try {
             has_streets = localStorage.getItem(STREETS_KEY) !== 'off';
+            has_heatmap = localStorage.getItem(HEATMAP_KEY) === 'on';
         } catch {
             has_streets = true;
         }
@@ -79,18 +94,33 @@
         return () => observer.disconnect();
     });
 
-    function toggle_streets() {
-        has_streets = !has_streets;
+    function remember(key: string, is_on: boolean) {
         try {
-            localStorage.setItem(STREETS_KEY, has_streets ? 'on' : 'off');
+            localStorage.setItem(key, is_on ? 'on' : 'off');
         } catch {
             // only isn't remembered then
         }
     }
 
+    function toggle_streets() {
+        has_streets = !has_streets;
+        remember(STREETS_KEY, has_streets);
+    }
+
+    function show_heatmap(is_on: boolean) {
+        has_heatmap = is_on;
+        selected = null;
+        remember(HEATMAP_KEY, is_on);
+    }
+
     let points = $derived(data?.points ?? []);
+    let cells = $derived(data?.coverage ?? []);
+    let weak_part = $derived(
+        cells.filter(({ rsrp }) => signal_quality(rsrp) === 'Weak').length / cells.length
+    );
     let spots = $derived([
         ...points,
+        ...cells,
         ...(data?.here ? [{ lat: data.here[0], lon: data.here[1] }] : []),
         ...(data?.places ?? []),
     ]);
@@ -125,7 +155,7 @@
     }
     let all_towers = $derived(tower_spots(points));
     let towers = $derived(
-        view && shows.towers
+        view && shows.towers && !has_heatmap
             ? cluster(all_towers.map((item) => ({ ...place(item.lat, item.lon), item })))
             : []
     );
@@ -156,6 +186,30 @@
         context.scale(ratio, ratio);
         const colors = is_dark ? SIGNAL.dark : SIGNAL.light;
         const surface = is_dark ? '#071c28' : '#ffffff';
+
+        if (has_heatmap) {
+            const radius = heat_radius(view);
+            const seen = cells
+                .map(({ lat, lon, rsrp }) => ({ ...place(lat, lon), rsrp }))
+                .filter(
+                    ({ x, y }) =>
+                        x > -radius && y > -radius && x < width + radius && y < height + radius
+                );
+            const { columns, rows, rsrp, weight } = heat(seen, width, height, radius);
+            const image = new ImageData(columns, rows);
+            for (let i = 0; i < weight.length; i++) {
+                if (weight[i] === 0) continue;
+                image.data.set([...heat_color(rsrp[i]), weight[i] * 165], i * 4);
+            }
+            const small = document.createElement('canvas');
+            small.width = columns;
+            small.height = rows;
+            small.getContext('2d')?.putImageData(image, 0, 0);
+            context.imageSmoothingQuality = 'high';
+            context.drawImage(small, 0, 0, columns * HEAT_STEP, rows * HEAT_STEP);
+            return;
+        }
+
         const placed = points.map((point) => ({ point, ...place(point.lat, point.lon) }));
 
         context.strokeStyle = is_dark ? 'rgba(134,164,177,0.35)' : 'rgba(85,113,126,0.35)';
@@ -228,19 +282,33 @@
         view = zoom_at(pan(view, dx / 2, dy / 2), x, y, by);
     }
 
+    function closest<T extends { lat: number; lon: number }>(
+        items: T[],
+        at: { x: number; y: number },
+        within_px: number
+    ): T | null {
+        let best: T | null = null;
+        let best_px = within_px;
+        for (const item of items) {
+            const { x, y } = place(item.lat, item.lon);
+            const px = Math.hypot(x - at.x, y - at.y);
+            if (px <= best_px) [best, best_px] = [item, px];
+        }
+        return best;
+    }
+
     function pointer_up(event: PointerEvent) {
         if (!pointers[event.pointerId]) return;
         delete pointers[event.pointerId];
         if (moved_px >= 4 || event.type === 'pointercancel') return;
         const at = from_frame(event);
-        let best: TrailPoint | null = null;
-        let best_px = 16;
-        for (const point of points) {
-            const { x, y } = place(point.lat, point.lon);
-            const px = Math.hypot(x - at.x, y - at.y);
-            if (px <= best_px) [best, best_px] = [point, px];
+        if (has_heatmap) {
+            const cell = view && closest(cells, at, heat_radius(view));
+            selected = cell && { kind: 'cell', cell };
+        } else {
+            const point = closest(points, at, 16);
+            selected = point && { kind: 'point', point };
         }
-        selected = best && { kind: 'point', point: best };
     }
 
     function zoom(by: number, x = 0, y = 0) {
@@ -305,12 +373,31 @@
     <div>
         <h2 class="font-semibold">Map</h2>
         <p class="quiet text-sm">
-            Where the device has been, and how well it heard its tower there
+            {has_heatmap
+                ? 'How strong the signal usually is, from all your trips'
+                : 'Where the device has been, and how well it heard its tower there'}
         </p>
+    </div>
+    <div
+        class="grid max-w-sm grid-cols-2 gap-1 rounded-lg bg-gray-100 p-1 text-sm font-semibold dark:bg-gray-800"
+        role="group"
+        aria-label="What the map shows"
+    >
+        {#each [{ label: 'Trail', is_on: false }, { label: 'Heatmap', is_on: true }] as { label, is_on } (label)}
+            <button
+                class="rounded-md px-3 py-1.5 {has_heatmap === is_on
+                    ? 'bg-white shadow dark:bg-gray-950'
+                    : 'quiet'}"
+                aria-pressed={has_heatmap === is_on}
+                onclick={() => show_heatmap(is_on)}>{label}</button
+            >
+        {/each}
     </div>
     <div class="flex flex-wrap gap-2">
         {@render toggle('Streets', has_streets, toggle_streets)}
-        {@render toggle('Towers', shows.towers, () => (shows.towers = !shows.towers))}
+        {#if !has_heatmap}
+            {@render toggle('Towers', shows.towers, () => (shows.towers = !shows.towers))}
+        {/if}
         {@render toggle('Bookmarks', shows.marks, () => (shows.marks = !shows.marks))}
         {@render toggle(
             'Encounters',
@@ -479,21 +566,43 @@
         {/if}
     </div>
 
-    <ul class="flex flex-wrap gap-x-4 gap-y-1 text-sm" aria-label="Signal">
-        {#each QUALITIES as quality (quality)}
+    {#if has_heatmap}
+        <div class="flex flex-col gap-3 text-sm sm:flex-row sm:items-end sm:justify-between">
+            <div class="w-full max-w-xs">
+                <div class="h-3 rounded-full" style:background={heat_scale}></div>
+                <div class="mt-1 flex justify-between">
+                    <span>Weak <span class="quiet">−120</span></span>
+                    <span>Strong <span class="quiet">−70 dBm</span></span>
+                </div>
+            </div>
+            {#if cells.length >= ENOUGH_CELLS}
+                <p class="quiet">
+                    {cells.length.toLocaleString()} spots measured, {Math.round(weak_part * 100)}%
+                    of them weak
+                </p>
+            {:else}
+                <p class="quiet">
+                    {cells.length} spots measured so far. It fills in as you drive around.
+                </p>
+            {/if}
+        </div>
+    {:else}
+        <ul class="flex flex-wrap gap-x-4 gap-y-1 text-sm" aria-label="Signal">
+            {#each QUALITIES as quality (quality)}
+                <li class="flex items-center gap-1.5">
+                    <span
+                        class="h-3 w-3 rounded-full"
+                        style:background={(is_dark ? SIGNAL.dark : SIGNAL.light)[quality]}
+                    ></span>
+                    {quality}
+                </li>
+            {/each}
             <li class="flex items-center gap-1.5">
-                <span
-                    class="h-3 w-3 rounded-full"
-                    style:background={(is_dark ? SIGNAL.dark : SIGNAL.light)[quality]}
-                ></span>
-                {quality}
+                <span class="h-3 w-3 rounded-full border-2 border-critical"></span>
+                No signal
             </li>
-        {/each}
-        <li class="flex items-center gap-1.5">
-            <span class="h-3 w-3 rounded-full border-2 border-critical"></span>
-            No signal
-        </li>
-    </ul>
+        </ul>
+    {/if}
 
     {#if selected}
         <div
@@ -511,6 +620,18 @@
                     <p class="quiet">
                         {#if point.rsrp !== null}{tower_name(point)} ·
                         {/if}{time.format(point.ts_ms)}
+                    </p>
+                {:else if selected.kind === 'cell'}
+                    {@const { cell } = selected}
+                    <p class="font-semibold">
+                        {signal_quality(cell.rsrp)} signal, {Math.round(cell.rsrp)} dBm on average
+                    </p>
+                    <p class="quiet">
+                        {#if cell.count === 1}
+                            Measured once
+                        {:else}
+                            Measured {cell.count} times, from {cell.worst} to {cell.best} dBm
+                        {/if}
                     </p>
                 {:else if selected.kind === 'towers'}
                     <p class="font-semibold">
@@ -569,7 +690,7 @@
                 area you look at. Without them, nothing leaves the device.
             {/if}
         </p>
-        {#if points.length > 0}
+        {#if points.length > 0 || cells.length > 0}
             <button class="font-semibold underline" onclick={clear}>Clear the map</button>
         {/if}
     </div>

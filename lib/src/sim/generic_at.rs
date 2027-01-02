@@ -11,7 +11,7 @@ use log::debug;
 use tokio::sync::{Mutex, oneshot};
 
 use crate::plmn::{PACKED_BCD_LEN, decode_packed_bcd};
-use crate::sim::{ServingCell, SimError};
+use crate::sim::{ServingCell, ServingSignal, SimError};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -75,6 +75,35 @@ pub async fn get_serving_cell(port: &str) -> Result<ServingCell, SimError> {
     let plmn = parse_operator(&send_at_command(port, READ_OPERATOR).await?)?;
     let (tac, cell) = parse_registration(&send_at_command(port, READ_REGISTRATION).await?)?;
     Ok(ServingCell { plmn, tac, cell })
+}
+
+/// Ask for the RSRP, with a command of Qualcomm. The Orbic doesn't know the
+/// standard `AT+CESQ`.
+const READ_SIGNAL: &str = "AT$QCRSRP?";
+
+pub async fn get_serving_signal(port: &str) -> Result<Option<ServingSignal>, SimError> {
+    parse_signal(&send_at_command(port, READ_SIGNAL).await?)
+}
+
+/// Parse `$QCRSRP: <pci>,<earfcn>,"<rsrp>"`, which goes on with the same for
+/// each neighbor. Without any cell, there's only an `OK`.
+fn parse_signal(response: &str) -> Result<Option<ServingSignal>, SimError> {
+    if !response.lines().any(|line| line.trim() == "OK") {
+        return Err(SimError::AtCommandError("no signal report".to_string()));
+    }
+    let fields = match answer_fields(response, "$QCRSRP:") {
+        Ok(fields) if fields != [""] => fields,
+        _ => return Ok(None),
+    };
+    if let [pci, earfcn, rsrp, ..] = fields[..]
+        && let (Ok(pci), Ok(earfcn), Ok(rsrp)) = (pci.parse(), earfcn.parse(), rsrp.parse::<f32>())
+        && (-145.0..=-20.0).contains(&rsrp)
+    {
+        return Ok(Some(ServingSignal { pci, earfcn, rsrp }));
+    }
+    Err(SimError::AtCommandError(
+        "the signal report makes no sense".to_string(),
+    ))
 }
 
 /// The fields of the answer that starts with this, without quotes
@@ -462,6 +491,24 @@ mod tests {
         assert!(registration("+CEREG: 2,2,\"1A2B\",\"0ABCDEF\",7").is_err());
         assert!(registration("+CEREG: 2,1,\"1A2B\",\"FFFFFFFF\",7").is_err());
         assert!(parse_registration("ERROR").is_err());
+    }
+
+    #[test]
+    fn parses_signal() {
+        let signal =
+            |answer: &str| parse_signal(&format!("AT$QCRSRP?\r\r\n{answer}\r\n\r\nOK\r\n"));
+        let found = signal("$QCRSRP: 372,2025,\"-097.40\",192,2025,\"-098.50\"").unwrap();
+        let expected = ServingSignal {
+            pci: 372,
+            earfcn: 2025,
+            rsrp: -97.4,
+        };
+        assert_eq!(found, Some(expected));
+        assert_eq!(signal("").unwrap(), None);
+        assert_eq!(signal("$QCRSRP: ").unwrap(), None);
+        assert!(signal("$QCRSRP: 372,2025,\"0\"").is_err());
+        assert!(signal("$QCRSRP: 372").is_err());
+        assert!(parse_signal("ERROR").is_err());
     }
 
     #[test]

@@ -27,10 +27,27 @@ pub struct ServingCell {
     pub cell: u32,
 }
 
+/// How well the modem hears the cell that it uses
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServingSignal {
+    pub pci: u16,
+    pub earfcn: u32,
+    /// dBm
+    pub rsrp: f32,
+}
+
 /// Ask the modem which LTE cell it is registered with.
 pub async fn serving_cell(device: &Device) -> Result<ServingCell, SimError> {
     match device {
         Device::Tplink | Device::Orbic => generic_at::get_serving_cell("/dev/smd7").await,
+        _ => Err(SimError::UnsupportedDevice),
+    }
+}
+
+/// Ask the modem how well it hears its LTE cell, or none if it doesn't hear any.
+pub async fn serving_signal(device: &Device) -> Result<Option<ServingSignal>, SimError> {
+    match device {
+        Device::Tplink | Device::Orbic => generic_at::get_serving_signal("/dev/smd7").await,
         _ => Err(SimError::UnsupportedDevice),
     }
 }

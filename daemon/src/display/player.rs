@@ -928,7 +928,7 @@ pub fn run_pages(
                 page_store.showing(player.page, now).await;
             }
             if saved_at.elapsed() >= SAVE_EVERY {
-                let unsaved = live.lock().unsaved();
+                let unsaved = live.lock().unsaved(false);
                 collection::save(unsaved).await;
                 saved_at = Instant::now();
             }
@@ -979,7 +979,7 @@ pub fn run_pages(
         if !player.settings.auto_flip {
             page_store.save(player.page).await;
         }
-        let unsaved = live.lock().unsaved();
+        let unsaved = live.lock().unsaved(true);
         collection::save(unsaved).await;
     });
 }
