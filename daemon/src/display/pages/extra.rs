@@ -681,7 +681,7 @@ pub(super) fn guest(canvas: &mut Canvas, data: &ScreenData) {
     canvas.header("GUEST WI-FI", BLUE, data);
     let (state, hint) = match guest.state {
         GuestState::On => ("", ""),
-        GuestState::Off => ("Off", "hold Menu: turn on"),
+        GuestState::Off => ("Off", "hold Menu: change"),
         GuestState::Starting => ("Starting...", ""),
         GuestState::Failed => ("Can't start", "hold Menu: change"),
     };
@@ -710,17 +710,22 @@ pub(super) fn guest(canvas: &mut Canvas, data: &ScreenData) {
     canvas.text_center("hold Menu: change", 114, &FONT_5X8, DIM);
 }
 
-/// What the guest Wi-Fi's menu does
-pub const GUEST_CHOICES: [Request; 2] = [Request::ToggleGuests, Request::NewGuestCode];
+/// What the menu of the guest Wi-Fi does. The hotspot is there too, as without
+/// it the web page may be out of reach.
+pub const GUEST_CHOICES: [Request; 3] = [
+    Request::ToggleGuests,
+    Request::NewGuestCode,
+    Request::ToggleHotspot,
+];
 
 pub fn render_guest_menu(data: &ScreenData, chosen: usize) -> Canvas {
-    let toggle = if data.guest.is_on {
-        "Turn off"
-    } else {
-        "Turn on"
-    };
-    let rows = [(toggle, "", false), ("New code", "", false)];
-    menu(data, "GUEST WI-FI", &rows, chosen, "wait to go back")
+    let state = |is_on| if is_on { "on" } else { "off" };
+    let rows = [
+        ("Guest Wi-Fi", state(data.guest.is_on), false),
+        ("New code", "", false),
+        ("Hotspot", state(data.is_hotspot_on), false),
+    ];
+    menu(data, "WI-FI", &rows, chosen, "wait to go back")
 }
 
 /// Confirms the mode

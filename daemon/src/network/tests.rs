@@ -17,6 +17,7 @@ struct FakeState {
     link: String,
     /// Where the hotspot doesn't start
     broken_channel: &'static str,
+    is_hotspot_off: bool,
 }
 
 /// A device that only remembers what it's told
@@ -80,7 +81,10 @@ impl Fake {
         match program {
             "rmmod" => state.fast_path = false,
             "hostapd_cli" => {
-                let is_up = args.contains("wlan0") || state.files.contains_key("/proc/7/cmdline");
+                let is_up = match args.contains("wlan0") {
+                    true => !state.is_hotspot_off,
+                    false => state.files.contains_key("/proc/7/cmdline"),
+                };
                 let config = state.files.get(WIFI_CONFIG).cloned().unwrap_or_default();
                 let channel = config.lines().find_map(|l| l.strip_prefix("channel="));
                 let channel = channel.unwrap_or("8");
@@ -97,11 +101,15 @@ impl Fake {
                     _ if args.contains("rhguest") => ("7", "/tmp/rhguest-hostapd"),
                     _ => ("5", "/tmp/hostapd_wlan0"),
                 };
+                if pid == "5" {
+                    state.is_hotspot_off = false;
+                }
                 let files = &mut state.files;
                 files.insert(format!("{name}.pid"), format!("{pid}\n"));
                 files.insert(format!("/proc/{pid}/cmdline"), args.to_string());
             }
             "kill" => {
+                state.is_hotspot_off |= args == "5";
                 state.files.remove(&format!("/proc/{args}/cmdline"));
             }
             "ip" if args == "neigh show dev rhguest0" => {
@@ -521,8 +529,9 @@ async fn test_hotspot_comes_back() {
     let (control, fake) = control(folder.path());
     give_hotspot(&fake);
     let change = |name: &str, password: Option<&str>| HotspotChange {
-        name: name.to_string(),
+        name: Some(name.to_string()),
         password: password.map(str::to_string),
+        ..Default::default()
     };
     assert_eq!(control.info().await.hotspot.name, "Old");
     for (name, password) in [
@@ -588,6 +597,107 @@ async fn test_hotspot_comes_back() {
     control.inner.lock().await.checked_at = None;
     control.tick().await;
     assert!(fake.file(WIFI_CONFIG).contains("ssid=New"));
+}
+
+#[tokio::test]
+async fn test_hidden_hotspot() {
+    let folder = tempfile::tempdir().unwrap();
+    let (control, fake) = control(folder.path());
+    give_hotspot(&fake);
+    let hide = |is_hidden| HotspotChange {
+        is_hidden: Some(is_hidden),
+        ..Default::default()
+    };
+    let is_hidden = || fake.file(WIFI_CONFIG).contains("ignore_broadcast_ssid=1");
+    assert!(control.change_hotspot(hide(false)).await.is_err());
+    let info = control.change_hotspot(hide(true)).await.unwrap().hotspot;
+    assert!(info.is_hidden && info.undo_secs.is_some());
+    assert_eq!(info.state, HotspotState::Starting);
+    control.tick().await;
+    assert!(is_hidden());
+    assert!(fake.file(WIFI_CONFIG).contains("ssid=Old\n"));
+
+    // nobody kept it
+    control.inner.lock().await.old_hotspot.as_mut().unwrap().1 -= UNDO_HOTSPOT_AFTER;
+    control.tick().await;
+    assert!(!is_hidden());
+
+    // after a restart, the device's own software starts a visible one
+    control.change_hotspot(hide(true)).await.unwrap();
+    control.keep_hotspot().await.unwrap();
+    let (again, fake) = self::control(folder.path());
+    give_hotspot(&fake);
+    again.tick().await;
+    assert!(fake.file(WIFI_CONFIG).contains("ignore_broadcast_ssid=1"));
+    assert!(again.info().await.hotspot.is_hidden);
+}
+
+#[tokio::test]
+async fn test_hotspot_turns_off() {
+    let folder = tempfile::tempdir().unwrap();
+    let (control, fake) = control(folder.path());
+    give_hotspot(&fake);
+    let turn = |is_on| HotspotChange {
+        is_on: Some(is_on),
+        ..Default::default()
+    };
+    let touches_wifi = || {
+        let log = fake.take_log();
+        log.iter()
+            .any(|l| l.starts_with("kill") || l.starts_with("hostapd"))
+    };
+    control.tick().await;
+    assert_eq!(control.info().await.hotspot.state, HotspotState::On);
+    fake.take_log();
+    let info = control.change_hotspot(turn(false)).await.unwrap().hotspot;
+    assert!(!info.is_on && info.state == HotspotState::Off);
+    assert!(!control.screen().is_hotspot_on);
+    // the web page gets its answer first
+    assert!(!touches_wifi());
+    control.tick().await;
+    assert!(fake.take_log().contains(&"kill 5".to_string()));
+    control.tick().await;
+    assert!(!touches_wifi());
+
+    // guests don't need it
+    let guests = GuestChange {
+        is_on: Some(true),
+        ..Default::default()
+    };
+    control.change_guests(guests).await.unwrap();
+    control.tick().await;
+    assert_eq!(control.inner.lock().await.guests.channel, Some(6));
+    assert!(!fake.take_log().join("\n").contains("hostapd_wlan0"));
+
+    // a change meanwhile waits until it's on, and needs nobody to keep it
+    let change = HotspotChange {
+        name: Some("New".to_string()),
+        ..Default::default()
+    };
+    let info = control.change_hotspot(change).await.unwrap().hotspot;
+    assert!(info.name == "New" && info.undo_secs.is_none());
+    control.tick().await;
+    assert!(!fake.take_log().join("\n").contains("hostapd_wlan0"));
+
+    // it stays off after a restart, until the buttons turn it on
+    let (again, fake) = self::control(folder.path());
+    give_hotspot(&fake);
+    again.tick().await;
+    assert!(fake.take_log().contains(&"kill 5".to_string()));
+    again.handle(Request::ToggleHotspot).await;
+    assert_eq!(again.info().await.hotspot.state, HotspotState::Starting);
+    again.tick().await;
+    assert!(fake.take_log().join("\n").contains("hostapd -B"));
+    again.inner.lock().await.devices = None;
+    assert_eq!(again.info().await.hotspot.state, HotspotState::On);
+
+    // the device's own software stops it when nobody uses it
+    fake.run("kill", "5", "").unwrap();
+    again.inner.lock().await.devices = None;
+    assert_eq!(again.info().await.hotspot.state, HotspotState::Stopped);
+    again.change_hotspot(turn(true)).await.unwrap();
+    again.tick().await;
+    assert!(fake.take_log().join("\n").contains("hostapd -B"));
 }
 
 #[tokio::test]
@@ -694,14 +804,14 @@ async fn test_guests() {
     control.inner.lock().await.stop_guests().await;
     control.inner.lock().await.guests.checked_at = None;
     control.tick().await;
-    assert_eq!(control.screen().1.state, guest::GuestState::Starting);
+    assert_eq!(control.screen().guest.state, guest::GuestState::Starting);
     assert!(!control.wifi_changed(&WifiState::Recovering).await);
     assert!(control.wifi_changed(&WifiState::Connected).await);
     control.tick().await;
-    assert_eq!(control.screen().1.state, guest::GuestState::Starting);
+    assert_eq!(control.screen().guest.state, guest::GuestState::Starting);
     assert!(control.wifi_changed(&WifiState::Failed).await);
     control.tick().await;
-    assert_eq!(control.screen().1.state, guest::GuestState::On);
+    assert_eq!(control.screen().guest.state, guest::GuestState::On);
     fake.take_log();
 
     // somebody ends all Wi-Fi programs
@@ -709,7 +819,7 @@ async fn test_guests() {
     control.inner.lock().await.guests.checked_at = None;
     control.tick().await;
     assert!(fake.take_log().join("\n").contains("hostapd -B -P"));
-    assert_eq!(control.screen().1.guests, 1);
+    assert_eq!(control.screen().guest.guests, 1);
 
     let info = control
         .change_guests(change(r#"{"is_on":false}"#))

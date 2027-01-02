@@ -16,21 +16,63 @@ pub struct Credentials {
     pub password: String,
 }
 
-/// What to change about the hotspot
-#[derive(Clone, Deserialize)]
+/// What the device's own software doesn't know
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    pub is_on: bool,
+    /// None as long as it's up to the device's own settings
+    pub is_hidden: Option<bool>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            is_on: true,
+            is_hidden: None,
+        }
+    }
+}
+
+/// What a change replaces, in case nobody keeps it
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Old {
+    #[serde(flatten)]
+    pub credentials: Credentials,
+    #[serde(default)]
+    pub is_hidden: Option<bool>,
+}
+
+/// What to change about the hotspot. Everything else stays the same.
+#[derive(Clone, Default, Deserialize)]
 #[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
 pub struct HotspotChange {
-    pub name: String,
-    /// Stays the same without one
+    pub is_on: Option<bool>,
+    pub name: Option<String>,
     pub password: Option<String>,
+    /// Whether the name isn't broadcast
+    pub is_hidden: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum HotspotState {
+    #[default]
+    Off,
+    Starting,
+    On,
+    /// It should be on, but the device's own software stopped it
+    Stopped,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[cfg_attr(feature = "apidocs", derive(utoipa::ToSchema))]
 pub struct HotspotInfo {
+    pub is_on: bool,
+    pub state: HotspotState,
     pub name: String,
-    /// How long until the old name and password return, unless the new ones are
-    /// kept
+    pub is_hidden: bool,
+    /// How long until the old settings return, unless the new ones are kept
     pub undo_secs: Option<u64>,
 }
 
@@ -140,6 +182,21 @@ pub fn change_config(config: &str, new: &Credentials) -> Option<String> {
     (read_config(&out).as_ref() == Some(new)).then_some(out)
 }
 
+const HIDDEN: &str = "ignore_broadcast_ssid=";
+
+/// Whether hostapd keeps the name to itself
+pub fn is_hidden(config: &str) -> bool {
+    let value = config.lines().find_map(|line| line.strip_prefix(HIDDEN));
+    value.is_some_and(|value| value.trim() != "0")
+}
+
+pub fn change_hidden(config: &str, is_hidden: bool) -> String {
+    let lines = config.lines().filter(|line| !line.starts_with(HIDDEN));
+    let mut out: String = lines.map(|line| format!("{line}\n")).collect();
+    out += &format!("{HIDDEN}{}\n", u8::from(is_hidden));
+    out
+}
+
 /// Changes the channel in the config of hostapd. On 2.4 GHz, a wide channel
 /// needs room above it, or else below it.
 pub fn change_channel(config: &str, channel: u8) -> Option<String> {
@@ -214,6 +271,23 @@ mod tests {
         );
         // an open network
         assert!(change_config("ssid=Old\n", &new).is_none());
+    }
+
+    #[test]
+    fn test_hidden() {
+        let config = "ssid=a\nignore_broadcast_ssid=0\nchannel=6\n";
+        assert!(!is_hidden(config) && !is_hidden("ssid=a\n"));
+        let hidden = change_hidden(config, true);
+        assert_eq!(hidden, "ssid=a\nchannel=6\nignore_broadcast_ssid=1\n");
+        assert!(is_hidden(&hidden));
+        assert!(!is_hidden(&change_hidden(&hidden, false)));
+    }
+
+    #[test]
+    fn test_old_settings() {
+        // from before the name could be hidden
+        let old: Old = serde_json::from_str(r#"{"name":"a","password":"b"}"#).unwrap();
+        assert!(old.credentials.name == "a" && old.is_hidden.is_none());
     }
 
     #[test]

@@ -187,6 +187,7 @@ pub struct ScreenData {
     pub wifi: WifiStatus,
     pub vpn: VpnInfo,
     pub guest: GuestInfo,
+    pub is_hotspot_on: bool,
     /// Of the web page
     pub port: u16,
     pub settings: ScreenSettings,
@@ -938,6 +939,7 @@ mod tests {
                 up_bytes: 108_892_620,
                 error: None,
             },
+            is_hotspot_on: true,
             guest: GuestInfo {
                 is_on: true,
                 state: GuestState::On,
@@ -1068,6 +1070,7 @@ mod tests {
             latest_towers: vec![],
             wifi: WifiStatus::default(),
             vpn: VpnInfo::default(),
+            is_hotspot_on: false,
             guest: GuestInfo::default(),
             storage: None,
             today: Today::default(),
@@ -1172,6 +1175,7 @@ mod tests {
         save("guest", render(Page::Guest, &sample(), 0));
         save("guest-off", render(Page::Guest, &empty(), 0));
         save("guest-menu", render_guest_menu(&sample(), 0));
+        save("guest-menu-off", render_guest_menu(&empty(), 2));
         let mut double = sample();
         double.vpn.is_double = true;
         double.vpn.first_stop = Some(favorite("London"));

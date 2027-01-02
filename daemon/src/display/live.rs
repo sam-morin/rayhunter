@@ -93,6 +93,7 @@ pub struct Surroundings {
     pub wifi: WifiStatus,
     pub vpn: VpnInfo,
     pub guest: GuestInfo,
+    pub is_hotspot_on: bool,
     pub port: u16,
     pub settings: ScreenSettings,
     pub colorblind_mode: bool,
@@ -492,6 +493,7 @@ impl LiveData {
             wifi: surroundings.wifi,
             vpn: surroundings.vpn,
             guest: surroundings.guest,
+            is_hotspot_on: surroundings.is_hotspot_on,
             port: surroundings.port,
             settings: surroundings.settings,
             storage: surroundings.disk.map(|disk| Storage {

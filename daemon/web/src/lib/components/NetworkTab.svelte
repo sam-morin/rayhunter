@@ -88,9 +88,9 @@
             <div>
                 <p class="font-semibold">Did your devices join “{hotspot.name}”?</p>
                 <p class="text-sm">
-                    The old name and password return in {Math.floor(
-                        hotspot.undo_secs / 60
-                    )}:{String(hotspot.undo_secs % 60).padStart(2, '0')}, in case nobody can join.
+                    The old settings return in {Math.floor(hotspot.undo_secs / 60)}:{String(
+                        hotspot.undo_secs % 60
+                    ).padStart(2, '0')}, in case nobody can join.
                 </p>
             </div>
             <div class="flex gap-2 text-sm font-semibold">
@@ -114,7 +114,7 @@
             <DevicesCard {devices} {firewall} {is_busy} {apply} />
         </div>
         <div class="flex min-w-0 flex-col gap-4">
-            <HotspotCard {hotspot} {is_busy} {change} />
+            <HotspotCard {hotspot} is_page_hidden={firewall.hide_on_wifi} {is_busy} {change} />
             <GuestCard {guest} uses_vpn={vpn.is_on} {is_busy} {change} />
             <RulesCard {devices} {firewall} {is_busy} {apply} />
             <SitesCard {firewall} {is_busy} {apply} />

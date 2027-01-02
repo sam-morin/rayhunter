@@ -72,8 +72,13 @@ export interface Firewall {
 
 /** The Wi-Fi for the user's own devices. Its password never leaves the device. */
 export interface Hotspot {
+    is_on: boolean;
+    /** `stopped` if the device's own software turned it off, as nobody used it */
+    state: 'off' | 'starting' | 'on' | 'stopped';
     name: string;
-    /** How long until the old name and password return, unless the new ones are kept */
+    /** Whether the name isn't broadcast */
+    is_hidden: boolean;
+    /** How long until the old settings return, unless the new ones are kept */
     undo_secs: number | null;
 }
 
@@ -141,8 +146,12 @@ export const remove_vpn_config = (host: string) =>
     send('DELETE', `/vpn-config/${encodeURIComponent(host)}`);
 export const set_dns = (dns: Partial<Pick<Dns, 'is_encrypted' | 'provider'>>) =>
     send('POST', '/dns', dns);
-export const set_hotspot = (hotspot: { name: string; password?: string }) =>
-    send('POST', '/hotspot', hotspot);
+export const set_hotspot = (hotspot: {
+    is_on?: boolean;
+    name?: string;
+    password?: string;
+    is_hidden?: boolean;
+}) => send('POST', '/hotspot', hotspot);
 export const keep_hotspot = () => send('POST', '/hotspot/keep');
 export const undo_hotspot = () => send('POST', '/hotspot/undo');
 export const set_guest_wifi = (

@@ -389,10 +389,29 @@ impl System {
     }
 
     /// Whether the hotspot's Wi-Fi was started with other settings
-    pub async fn is_hotspot_outdated(&self) -> bool {
-        let now = hotspot::read_config(&self.read(WIFI_CONFIG).await);
+    pub async fn is_hotspot_outdated(&self, is_hidden: Option<bool>) -> bool {
+        let config = self.read(WIFI_CONFIG).await;
+        let now = hotspot::read_config(&config);
         let wanted = self.hotspot_credentials().await;
-        now.is_some() && wanted.is_some() && now != wanted
+        let is_other = is_hidden.is_some_and(|wanted| wanted != hotspot::is_hidden(&config));
+        now.is_some() && wanted.is_some() && (now != wanted || is_other)
+    }
+
+    pub async fn is_hotspot_hidden(&self) -> bool {
+        hotspot::is_hidden(&self.read(WIFI_CONFIG).await)
+    }
+
+    pub async fn is_hotspot_running(&self) -> bool {
+        let pid = self.read(WIFI_PID).await;
+        let Ok(number) = pid.trim().parse::<u32>() else {
+            return false;
+        };
+        let command = self.read(&format!("/proc/{number}/cmdline")).await;
+        command.contains(WIFI_PID)
+    }
+
+    pub async fn stop_hotspot(&self) {
+        self.stop(WIFI_PID).await;
     }
 
     /// Ends a program, if the file with its process ID is right.
@@ -419,12 +438,15 @@ impl System {
 
     /// Starts the hotspot's Wi-Fi with the saved settings, like the device's
     /// own software does.
-    pub async fn restart_hotspot(&self) -> Result<(), String> {
+    pub async fn restart_hotspot(&self, is_hidden: Option<bool>) -> Result<(), String> {
         let wanted = self.hotspot_credentials().await;
         let wanted = wanted.ok_or("couldn't read the Wi-Fi settings")?;
         let config = self.read(WIFI_CONFIG).await;
-        let config =
+        let mut config =
             hotspot::change_config(&config, &wanted).ok_or("the Wi-Fi config looks different")?;
+        if let Some(is_hidden) = is_hidden {
+            config = hotspot::change_hidden(&config, is_hidden);
+        }
         self.start_hotspot(&config).await
     }
 
@@ -559,7 +581,13 @@ impl System {
     pub fn guest_dns_address(&self) -> SocketAddr {
         #[cfg(test)]
         if self.fake.is_some() {
-            return SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+            // other tests may use the same port for TCP only
+            let both = |_| {
+                let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+                let address = tcp.local_addr().ok()?;
+                std::net::UdpSocket::bind(address).ok().map(|_| address)
+            };
+            return (0..50).find_map(both).expect("no free port");
         }
         SocketAddr::from((GUEST_IP, DNS_PORT))
     }

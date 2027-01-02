@@ -176,7 +176,7 @@ pub async fn undo_firewall(State(state): State<Arc<ServerState>>) -> Answer<Netw
         (status = StatusCode::BAD_REQUEST, description = "The name or password doesn't work")
     ),
     summary = "Change the hotspot",
-    description = "Change the name or password of the hotspot. Every device on it has to join again. It's undone after 5 minutes, unless it's kept."
+    description = "Turn the hotspot on or off, change its name or password, or hide the name. Everything is optional. With a new name or password, or if the name gets hidden or visible, every device has to join again, and it's undone after 5 minutes, unless it's kept."
 ))]
 pub async fn set_hotspot(
     State(state): State<Arc<ServerState>>,

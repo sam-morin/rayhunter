@@ -803,7 +803,9 @@ pub fn run_pages(
             }
             around.wifi = wifi.read().await.clone();
             if let Some(network) = &network {
-                (around.vpn, around.guest) = network.screen();
+                let screen = network.screen();
+                (around.vpn, around.guest) = (screen.vpn, screen.guest);
+                around.is_hotspot_on = screen.is_hotspot_on;
                 player.has_guests = true;
                 player.vpn_rows = vpn_choices(&around.vpn).len();
             }
@@ -1181,7 +1183,7 @@ mod tests {
         assert_eq!(test.wait(10_000), View::Page(Page::Guest));
         assert_eq!(test.player.wants_guest, None);
         test.press(MENU, 800);
-        for row in [1, 0, 1] {
+        for row in [1, 2, 0, 1] {
             assert_eq!(test.press(MENU, 100), View::Guest(row));
         }
         assert_eq!(test.press(MENU, 800), View::Page(Page::Guest));
