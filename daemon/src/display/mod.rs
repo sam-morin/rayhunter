@@ -14,6 +14,7 @@ pub mod player;
 pub mod score;
 pub mod settings;
 pub mod splash;
+mod stock_screen;
 mod text;
 pub mod traffic;
 pub mod trail;

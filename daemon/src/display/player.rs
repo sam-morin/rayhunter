@@ -28,6 +28,7 @@ use crate::display::pages::{
     render_settings, render_stealth_hint, render_unusual_tower, render_vpn_menu, vpn_choices,
 };
 use crate::display::settings::{ScreenSettings, SettingsStore, StayOn};
+use crate::display::stock_screen::StockScreen;
 use crate::stats::DiskStats;
 
 /// How long each page shows if nobody presses anything
@@ -677,6 +678,7 @@ pub fn run_pages(
         let mut state = DisplayState::Paused;
         let mut player = Player::new(Instant::now());
         let mut power = ScreenPower::new(Path::new(DISPLAY_PATH));
+        let mut stock_screen = StockScreen::default();
         player.controls_screen = power.is_on().await.is_some();
         info!("can control the screen: {}", player.controls_screen);
         // after a restart in stealth mode, nothing of ours is on the screen yet
@@ -734,6 +736,7 @@ pub fn run_pages(
             }
 
             let view = player.view(now);
+            stock_screen.set_hidden(view != View::Aside).await;
             if std::mem::take(&mut player.wants_mark) {
                 let mark = live.lock().mark(now);
                 info!("bookmarked {mark:?}");
@@ -867,6 +870,7 @@ pub fn run_pages(
                 _ = tokio::time::sleep(delay) => {}
             }
         }
+        stock_screen.set_hidden(false).await;
         if !player.settings.auto_flip {
             page_store.save(player.page).await;
         }
